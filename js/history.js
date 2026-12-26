@@ -85,6 +85,46 @@ const HistoryService = (() => {
 
   let loadSeq = 0; // Ignore les réponses périmées si l'on change vite de mois
 
+  // Cache de session pour les jours passés (< aujourd'hui) afin d'économiser les lectures Firebase.
+  // Valeur stockée : { v: <donnée|null> }. Le jour courant est toujours relu en direct.
+  const dayCache = new Map();
+  let cacheLoadedFor = "";
+
+  function getSessionStorageKey(todayStr, staffKey) {
+    return `gc_histo_cache_v1_${todayStr}_${staffKey}`;
+  }
+
+  function hydrateSessionCache(todayStr, staffKey) {
+    const key = getSessionStorageKey(todayStr, staffKey);
+    if (cacheLoadedFor === key) return;
+    dayCache.clear();
+    cacheLoadedFor = key;
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        Object.entries(parsed).forEach(([k, v]) => dayCache.set(k, v));
+      }
+    } catch (e) {}
+  }
+
+  function persistSessionCache(todayStr, staffKey) {
+    try {
+      if (typeof sessionStorage === "undefined") return;
+      const key = getSessionStorageKey(todayStr, staffKey);
+      const obj = {};
+      dayCache.forEach((v, k) => { obj[k] = v; });
+      sessionStorage.setItem(key, JSON.stringify(obj));
+    } catch (e) {}
+  }
+
+  function clearCache() {
+    dayCache.clear();
+    cacheLoadedFor = "";
+  }
+
   async function loadHistorique(staffKey) {
     const seq = ++loadSeq;
     if (!staffKey) {
@@ -130,20 +170,42 @@ const HistoryService = (() => {
     const isSec = TeamService.isSecuriteRole(staffKey);
 
     // CONFIDENTIALITÉ : on lit uniquement les lignes du collaborateur, jamais celles de l'équipe.
-    // Deux écritures possibles de sa clé (avec ou sans tirets/accents).
+    // ÉCONOMIE FIREBASE : les jours passés (< aujourd'hui) sont mis en cache pour la session,
+    // et on ne teste la seconde variante de clé que si la première est vide.
+    hydrateSessionCache(todayStr, staffKey);
     const keys = Array.from(new Set([staffKey, StaffPhotoService.normalize(staffKey)]));
-    const readOwn = async node => {
+    let cacheDirty = false;
+
+    const readDay = async (node, iso) => {
+      const cKey = `${node}|${iso}`;
+      const isPast = iso < todayStr;
+      if (isPast && dayCache.has(cKey)) return dayCache.get(cKey);
+      let found = null;
+      for (const k of keys) {
+        const val = (await db.ref(`${node}/${iso}/${k}`).once("value")).val();
+        if (val !== null && val !== undefined) {
+          found = val;
+          break;
+        }
+      }
+      if (isPast) {
+        dayCache.set(cKey, found);
+        cacheDirty = true;
+      }
+      return found;
+    };
+
+    const readOwn = async (node, targetDates = dates) => {
       const map = {};
-      await Promise.all(dates.map(async ({ iso }) => {
-        const snaps = await Promise.all(keys.map(k => db.ref(`${node}/${iso}/${k}`).once("value")));
-        const found = snaps.map(s => s.val()).find(v => v !== null && v !== undefined);
-        if (found !== undefined) map[iso] = found;
+      await Promise.all(targetDates.map(async ({ iso }) => {
+        const found = await readDay(node, iso);
+        if (found !== null && found !== undefined) map[iso] = found;
       }));
       return map;
     };
 
-    const [punchRes, presRes, motifRes] = await Promise.allSettled(
-      ["punches", "presences", "broadcast/motifs"].map(node => withTimeout(readOwn(node), 10000))
+    const [punchRes, presRes] = await Promise.allSettled(
+      ["punches", "presences"].map(node => withTimeout(readOwn(node), 10000))
     );
     if (seq !== loadSeq) return;
     if (punchRes.status === "rejected") {
@@ -154,7 +216,30 @@ const HistoryService = (() => {
     }
     const punchesMap = punchRes.value;
     const presencesMap = presRes.status === "fulfilled" ? presRes.value : {};
+
+    // Ne lire broadcast/motifs que pour les jours où un retard existe sans motif déjà présent dans punches/presences
+    const motifDates = dates.filter(({ iso }) => {
+      const pu = punchesMap[iso];
+      const pr = presencesMap[iso];
+      if (!pu && !pr) return false;
+      if (pu?.motif || pr?.motif) return false;
+      const hA = pu?.hA || pr?.hA || "";
+      const hP = TeamService.getEffectiveHP(staffKey, iso, pr?.hP || pu?.hP || "", hA);
+      const late = (hA && hP && calculateLateMinutes(hP, hA, staffKey, iso) > 0)
+        || (pr && typeof pr.retardMin === "number" && pr.retardMin > 0)
+        || (pu && typeof pu.retardMin === "number" && pu.retardMin > 0)
+        || Boolean(pu?.retard || pr?.retard);
+      return late;
+    });
+    const motifRes = motifDates.length
+      ? await withTimeout(readOwn("broadcast/motifs", motifDates), 8000).then(
+          value => ({ status: "fulfilled", value }),
+          reason => ({ status: "rejected", reason })
+        )
+      : { status: "fulfilled", value: {} };
+    if (seq !== loadSeq) return;
     const motifsMap = motifRes.status === "fulfilled" ? motifRes.value : {};
+    if (cacheDirty) persistSessionCache(todayStr, staffKey);
     // Sans les présences RH, on ne peut pas affirmer qu'un jour sans pointage est une absence
     const absentLabel = presRes.status === "fulfilled" ? "Absent" : "Non pointé";
 
@@ -351,6 +436,7 @@ const HistoryService = (() => {
   return {
     loadHistorique,
     goToToday,
+    clearCache,
     calculateLateMinutes,
     initControls
   };

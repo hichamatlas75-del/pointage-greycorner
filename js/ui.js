@@ -499,6 +499,21 @@ const AdminController = (() => {
   }
 
   function init() {
+    const btnRefresh = document.getElementById("btnRefreshAdmin");
+    btnRefresh?.addEventListener("click", async () => {
+      if (currentRole !== "gerant" || btnRefresh.disabled) return;
+      btnRefresh.disabled = true;
+      const prev = btnRefresh.textContent;
+      btnRefresh.textContent = "⏳ …";
+      try {
+        await openAdmin(true);
+        UIService.toast("Supervision actualisée ✅");
+      } finally {
+        btnRefresh.disabled = false;
+        btnRefresh.textContent = prev;
+      }
+    });
+
     document.getElementById("btnCloseAdmin")?.addEventListener("click", () => {
       document.getElementById("adminWrap").style.display = "none";
       document.getElementById("planningPanel").style.display = "block";

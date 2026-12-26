@@ -5,7 +5,7 @@
  * =========================================================================
  */
 
-const CACHE_NAME = "greycorner-pwa-v1.10.1-fb8-stable";
+const CACHE_NAME = "greycorner-pwa-v1.10.2-fb8-stable";
 
 const PRECACHE_ASSETS = [
   "./",

@@ -513,19 +513,49 @@ const App = (() => {
     });
   }
 
-  // L'app reste souvent ouverte plusieurs jours : au changement de date, on repart sur un écran neuf
+  // L'app reste souvent ouverte plusieurs jours : au changement de date (ou passage d'heure Auto), on met à jour l'écran
   let displayedDay = "";
+  let lastAutoArrival = null;
   function checkDayChange() {
     const today = TimeService.currentDateStr();
-    if (!displayedDay) { displayedDay = today; return; }
-    if (today === displayedDay || PunchController.isBusy()) return;
+    const selected = StorageService.getSelectedStaff();
+    const logged = Boolean(selected && AdminController.getRole());
+
+    if (!displayedDay) {
+      displayedDay = today;
+      if (logged) {
+        const staffKey = SecurityService.keyStaff(selected);
+        if (TeamService.isAutoPunch(staffKey)) lastAutoArrival = TeamService.getAutoArrival(staffKey, today);
+      }
+      return;
+    }
+
+    if (today === displayedDay) {
+      if (!logged || PunchController.isBusy()) return;
+      const staffKey = SecurityService.keyStaff(selected);
+      if (!TeamService.isAutoPunch(staffKey)) return;
+      const currentAuto = TeamService.getAutoArrival(staffKey, today);
+      if (lastAutoArrival === null) {
+        lastAutoArrival = currentAuto;
+        return;
+      }
+      if (currentAuto !== lastAutoArrival) {
+        lastAutoArrival = currentAuto;
+        PunchController.refreshToday(staffKey);
+        HistoryService.loadHistorique(staffKey);
+      }
+      return;
+    }
+
+    if (PunchController.isBusy()) return;
     displayedDay = today;
+    lastAutoArrival = null;
 
     HistoryService.goToToday();
     TeamService.syncTodayGoogleSheets();
-    const selected = StorageService.getSelectedStaff();
-    if (!selected || !AdminController.getRole()) return;
+    if (!logged) return;
     const staffKey = SecurityService.keyStaff(selected);
+    if (TeamService.isAutoPunch(staffKey)) lastAutoArrival = TeamService.getAutoArrival(staffKey, today);
     UIService.resetPunchZone();
     PunchController.refreshToday(staffKey);
     HistoryService.loadHistorique(staffKey);
