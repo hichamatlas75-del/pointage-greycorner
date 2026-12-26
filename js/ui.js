@@ -174,9 +174,12 @@ const UIService = (() => {
       zone.appendChild(box);
     }
     const off = !plan || plan.off || !plan.hP;
+    const shiftTitle = off
+      ? "Aujourd'hui"
+      : (plan.inMatin && plan.inSoir ? "Double service" : (plan.inMatin ? "Service du matin" : "Service du soir"));
     box.className = "pointed-box";
     box.innerHTML = `
-      <div class="label-caps mb-1" style="color:var(--emerald-neon);letter-spacing:.15em">${off ? "Aujourd'hui" : (plan.inMatin ? "Service du matin" : "Service du soir")}</div>
+      <div class="label-caps mb-1" style="color:var(--emerald-neon);letter-spacing:.15em">${shiftTitle}</div>
       <div class="pointed-time">${off ? "Repos" : escapeHtml(plan.hP)}</div>
       <div style="font-size:12px;font-weight:700;margin-top:10px;color:var(--text-secondary)">${off ? "Aucun service prévu au planning." : "Rien à faire : votre présence suit le planning."}</div>
       <div class="label-caps mt-2" style="font-size:9.5px;color:var(--text-secondary)">${escapeHtml(dStr)}</div>

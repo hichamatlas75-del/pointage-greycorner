@@ -297,8 +297,22 @@ const PunchController = (() => {
       const plan = TeamService.getMenagePlanningInfo(staffKey, dStr);
       UIService.renderAutoBox(dStr, plan);
       const { punch, presence } = await readToday(staffKey, dStr).catch(() => ({ punch: null, presence: null }));
-      if (isExplicitMaladie(presence) || isExplicitMaladie(punch)) UIService.renderMaladieBox(dStr);
-      else if (presence?.off === true) UIService.renderAutoBox(dStr, { off: true });
+      if (isExplicitMaladie(presence) || isExplicitMaladie(punch)) {
+        UIService.renderMaladieBox(dStr);
+      } else if (presence?.off === true) {
+        UIService.renderAutoBox(dStr, { off: true });
+      } else if (punch?.hA || presence?.hA) {
+        renderServerPunch(staffKey, dStr, punch?.hA || presence?.hA, presence?.hP || punch?.hP || "");
+      } else if (presence?.hP && presence.hP !== plan?.hP) {
+        const min = TimeService.timeToMin(presence.hP);
+        UIService.renderAutoBox(dStr, {
+          ...plan,
+          off: false,
+          hP: presence.hP,
+          inMatin: min !== null && min < 690,
+          inSoir: min === null || min >= 690
+        });
+      }
       return;
     }
     if (StorageService.isPunchedLocal(dStr, staffKey)) {
@@ -772,6 +786,7 @@ const App = (() => {
           } else {
             btnSwitch?.classList.add("hidden");
           }
+        const adminOpen = document.getElementById("adminWrap")?.style.display === "flex";
         if (selected) {
           const staffKey = SecurityService.keyStaff(selected);
           const exists = equipeList.some(e => SecurityService.keyStaff(e.n) === staffKey);
@@ -781,9 +796,11 @@ const App = (() => {
             return;
           }
 
-          document.getElementById("selection").classList.add("hidden");
-          document.getElementById("action").classList.remove("hidden");
-          document.getElementById("planningPanel").style.display = "block";
+          if (!adminOpen) {
+            document.getElementById("selection").classList.add("hidden");
+            document.getElementById("action").classList.remove("hidden");
+            document.getElementById("planningPanel").style.display = "block";
+          }
           document.getElementById("username").textContent = selected;
 
           // Photo ou Monogramme & Badge de rôle
@@ -820,9 +837,11 @@ const App = (() => {
           if (typeof AdvanceService !== "undefined") {
             AdvanceService.detachListener();
           }
-          document.getElementById("selection").classList.remove("hidden");
-          document.getElementById("action").classList.add("hidden");
-          document.getElementById("planningPanel").style.display = "block";
+          if (!adminOpen) {
+            document.getElementById("selection").classList.remove("hidden");
+            document.getElementById("action").classList.add("hidden");
+            document.getElementById("planningPanel").style.display = "block";
+          }
           renderStaffSelectionList(equipeList);
         }
       });

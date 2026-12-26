@@ -392,8 +392,12 @@ const TeamService = (() => {
 
   // Accepte le planning Firebase seulement s'il contient bien les 7 jours des deux semaines
   function setMenagePlanning(val) {
+    const validDays = new Set(["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]);
     const week = w => {
-      const list = Object.values(val?.[w]?.schedules || {}).filter(s => s && s.day);
+      const list = Object.values(val?.[w]?.schedules || {})
+        .filter(s => s && s.day)
+        .map(s => ({ ...s, day: String(s.day).trim().toLowerCase() }))
+        .filter(s => validDays.has(s.day));
       return new Set(list.map(s => s.day)).size === 7 ? { title: w, schedules: list } : null;
     };
     const S1 = week("S1"), S2 = week("S2");

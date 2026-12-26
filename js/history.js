@@ -260,7 +260,7 @@ const HistoryService = (() => {
         statusHTML = `
           <div class="histo-status histo-absent">
             <span class="histo-dot" style="background:rgba(232,233,239,.18)"></span>
-            ${isToday && isAuto ? `Auto à ${hP}` : isToday ? "Pas encore pointé" : absentLabel}
+            ${isToday && isAuto && hP ? `Auto à ${hP}` : isToday ? "Pas encore pointé" : absentLabel}
           </div>`;
       }
 

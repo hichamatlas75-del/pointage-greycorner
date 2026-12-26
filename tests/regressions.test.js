@@ -69,13 +69,15 @@ describe("Non-régression : resets, plannings et identification", () => {
   });
 
   test("Le planning ménage Firebase remplace la copie locale, sauf s'il est incomplet", () => {
-    const days = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+    const days = ["Lundi", " mardi ", "MERCREDI", "jeudi", "vendredi", "samedi", "dimanche"];
     const week = { schedules: days.map(day => ({ day, matin: { staff: "SOUAD" }, soir: { staff: "hakima / FOUZIA" } })) };
     assert.equal(TeamService.setMenagePlanning({ S1: week, S2: week }), true);
     assert.equal(TeamService.getEffectiveHP("EL_GORRAMY_SOUAD", "2026-12-22"), "06:30");
     assert.equal(TeamService.isPlannedOff("ABOUARSSA_EDRISSIA", "2026-12-22"), true);
     assert.equal(TeamService.setMenagePlanning({ S1: week }), false);
     assert.equal(TeamService.isPlannedOff("EL_GORRAMY_SOUAD", "2026-12-22"), true);
+    const badWeek = { schedules: ["j1", "j2", "j3", "j4", "j5", "j6", "j7"].map(day => ({ day, matin: { staff: "SOUAD" } })) };
+    assert.equal(TeamService.setMenagePlanning({ S1: badWeek, S2: badWeek }), false);
     TeamService.setMenagePlanning(null);
   });
 
