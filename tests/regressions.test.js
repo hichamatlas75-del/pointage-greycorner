@@ -7,7 +7,8 @@ const { TeamService } = require("../js/plannings.js");
 const TEAM = [
   { n: "BOUCHNAK NAOUAL", t: "cuisine" }, { n: "MOUJAHID IMANE", t: "cuisine" }, { n: "ZAIR FATIMA", t: "cuisine" },
   { n: "SBAI HAKIMA", t: "menage" }, { n: "NOUVELLE TEST", t: "menage" },
-  { n: "EL GOURRAMY SOUAD", t: "menage" }, { n: "ABOUARSA EDDRISSIA", t: "menage" }, { n: "GARDE ALI", t: "securite" },
+  { n: "EL_GORRAMY SOUAD", t: "menage" }, { n: "ABOUARSSA EDRISSIA", t: "menage" },
+  { n: "ZHAR FOUZIA", t: "menage" }, { n: "GARDE ALI", t: "securite" },
   { n: "EN-NHAILI SOUMIA", t: "caisse" }, { n: "SLIMANE AHMED", t: "service" }, { n: "ALAMI FATIMA", t: "service" }
 ];
 
@@ -46,19 +47,36 @@ describe("Non-régression : resets, plannings et identification", () => {
     assert.equal(TeamService.getEffectiveHP("NOUVELLE_TEST", "2026-12-21", "", "12:10"), "12:00");
   });
 
-  test("Souad et Edrissia : même horaire, sur deux semaines", () => {
-    const S1 = ["12:00", "", "12:00", "06:30", "14:00", "06:30", "14:00"]; // lundi 21/12/2026
-    const S2 = ["", "12:00", "06:30", "12:00", "06:30", "14:00", "06:30"]; // lundi 28/12/2026
-    [...S1, ...S2].forEach((hP, i) => {
-      const day = new Date(Date.UTC(2026, 11, 21 + i)).toISOString().slice(0, 10);
-      for (const k of ["EL_GOURRAMY_SOUAD", "ABOUARSA_EDDRISSIA"]) {
+  test("Ménage : deux binômes, un jour de repos par personne et par semaine", () => {
+    // Lundi 21/12/2026 = S1, lundi 28/12/2026 = S2
+    const M = "06:30", s = "12:00", w = "14:00", R = "";
+    const expected = {
+      EL_GORRAMY_SOUAD:   [s, R, s, M, w, M, w,  M, s, R, s, M, w, M],
+      ABOUARSSA_EDRISSIA: [s, M, s, R, w, M, w,  R, s, M, s, M, w, M],
+      SBAI_HAKIMA:        [R, s, M, s, M, w, M,  s, R, s, M, w, M, w],
+      ZHAR_FOUZIA:        [M, s, R, s, M, w, M,  s, M, s, R, w, M, w]
+    };
+    for (const [k, days] of Object.entries(expected)) {
+      assert.equal(TeamService.isAutoPunch(k), true, k);
+      days.forEach((hP, i) => {
+        const day = new Date(Date.UTC(2026, 11, 21 + i)).toISOString().slice(0, 10);
         assert.equal(TeamService.getEffectiveHP(k, day), hP, `${k} ${day}`);
         assert.equal(TeamService.isPlannedOff(k, day), hP === "", `${k} repos ${day}`);
-      }
-    });
-    // Hakima et Fouzia inchangées
-    assert.equal(TeamService.getEffectiveHP("SBAI_HAKIMA", "2026-12-21"), "12:00");
-    assert.equal(TeamService.getEffectiveHP("SBAI_HAKIMA", "2026-12-22"), "06:30");
+      });
+    }
+    assert.equal(TeamService.isAutoPunch("NOUVELLE_TEST"), false);
+    assert.equal(TeamService.isAutoPunch("BOUCHNAK_NAOUAL"), false);
+  });
+
+  test("Le planning ménage Firebase remplace la copie locale, sauf s'il est incomplet", () => {
+    const days = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+    const week = { schedules: days.map(day => ({ day, matin: { staff: "SOUAD" }, soir: { staff: "hakima / FOUZIA" } })) };
+    assert.equal(TeamService.setMenagePlanning({ S1: week, S2: week }), true);
+    assert.equal(TeamService.getEffectiveHP("EL_GORRAMY_SOUAD", "2026-12-22"), "06:30");
+    assert.equal(TeamService.isPlannedOff("ABOUARSSA_EDRISSIA", "2026-12-22"), true);
+    assert.equal(TeamService.setMenagePlanning({ S1: week }), false);
+    assert.equal(TeamService.isPlannedOff("EL_GORRAMY_SOUAD", "2026-12-22"), true);
+    TeamService.setMenagePlanning(null);
   });
 
   test("Repos prévus", () => {

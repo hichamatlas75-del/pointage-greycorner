@@ -359,33 +359,47 @@ const TeamService = (() => {
     }
   }
 
-  // ─── PLANNING FIXE MÉNAGE (Alternance 2 semaines S1 / S2) ───
-  const MENAGE_PLANNING_DATA = {
+  // ─── PLANNING MÉNAGE (Alternance 2 semaines S1 / S2, deux binômes) ───
+  // Source : Firebase settings/plannings/menage (écran « Plannings » du dashboard).
+  // Copie de secours utilisée tant que Firebase n'a pas répondu.
+  const MENAGE_PLANNING_DEFAULT = {
     S1: {
       title: "Semaine 01",
       schedules: [
-        { day: "lundi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima / Souad / Edrissia" } },
-        { day: "mardi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "mercredi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia / Souad / Edrissia" } },
-        { day: "jeudi", matin: { staff: "Fouzia / Souad / Edrissia" }, soir: { staff: "Hakima" } },
-        { day: "vendredi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia / Souad / Edrissia" } },
-        { day: "samedi", matin: { staff: "Hakima / Souad / Edrissia" }, soir: { staff: "Fouzia" } },
-        { day: "dimanche", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia / Souad / Edrissia" } }
+        { day: "lundi", matin: { staff: "Fouzia" }, soir: { staff: "Edrissia / Souad" } },
+        { day: "mardi", matin: { staff: "Edrissia" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "mercredi", matin: { staff: "Hakima" }, soir: { staff: "Edrissia / Souad" } },
+        { day: "jeudi", matin: { staff: "Souad" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "vendredi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Edrissia / Souad" } },
+        { day: "samedi", matin: { staff: "Edrissia / Souad" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "dimanche", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Edrissia / Souad" } }
       ]
     },
     S2: {
       title: "Semaine 02",
       schedules: [
-        { day: "lundi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "mardi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima / Souad / Edrissia" } },
-        { day: "mercredi", matin: { staff: "Hakima / Souad / Edrissia" }, soir: { staff: "Fouzia" } },
-        { day: "jeudi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima / Souad / Edrissia" } },
-        { day: "vendredi", matin: { staff: "Hakima / Fouzia / Souad / Edrissia" }, soir: { staff: "Hakima / Fouzia" } },
-        { day: "samedi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia / Souad / Edrissia" } },
-        { day: "dimanche", matin: { staff: "Hakima / Fouzia / Souad / Edrissia" }, soir: { staff: "Hakima / Fouzia" } }
+        { day: "lundi", matin: { staff: "Souad" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "mardi", matin: { staff: "Fouzia" }, soir: { staff: "Edrissia / Souad" } },
+        { day: "mercredi", matin: { staff: "Edrissia" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "jeudi", matin: { staff: "Hakima" }, soir: { staff: "Edrissia / Souad" } },
+        { day: "vendredi", matin: { staff: "Edrissia / Souad" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "samedi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Edrissia / Souad" } },
+        { day: "dimanche", matin: { staff: "Edrissia / Souad" }, soir: { staff: "Hakima / Fouzia" } }
       ]
     }
   };
+  let menagePlanning = MENAGE_PLANNING_DEFAULT;
+
+  // Accepte le planning Firebase seulement s'il contient bien les 7 jours des deux semaines
+  function setMenagePlanning(val) {
+    const week = w => {
+      const list = Object.values(val?.[w]?.schedules || {}).filter(s => s && s.day);
+      return new Set(list.map(s => s.day)).size === 7 ? { title: w, schedules: list } : null;
+    };
+    const S1 = week("S1"), S2 = week("S2");
+    menagePlanning = (S1 && S2) ? { S1, S2 } : MENAGE_PLANNING_DEFAULT;
+    return !!(S1 && S2);
+  }
 
   function getMenageWeekKey(dateISO) {
     if (!dateISO) dateISO = TimeService.currentDateStr();
@@ -411,15 +425,37 @@ const TeamService = (() => {
   const isHakima = empKey => matchPerson(empKey, { last: ["SBAI"], first: ["HAKIMA"], role: "menage" });
   const isFouzia = empKey => matchPerson(empKey, { last: ["EZHAR", "ZHAR", "FOUZIA6ZHAR"], first: ["FOUZIA"], role: "menage" });
 
-  // Souad et Edrissia travaillent en équipe : même horaire
   const isSouad = empKey => matchPerson(empKey, { last: ["GORRAMY", "GOURRAMY", "ELGORRAMY", "ELGOURRAMY"], first: ["SOUAD"], role: "menage" });
-  const isEdrissia = empKey => matchPerson(empKey, { last: ["ABOUARSA"], first: ["EDRISSIA", "EDDRISSIA", "IDRISSIA", "DRISSIA"], role: "menage" });
+  const isEdrissia = empKey => matchPerson(empKey, { last: ["ABOUARSA", "ABOUARSSA"], first: ["EDRISSIA", "EDDRISSIA", "IDRISSIA", "DRISSIA"], role: "menage" });
+
+  // Prénom tel qu'il figure dans le planning, ou null
+  function getMenageMember(empKey) {
+    if (!empKey) return null;
+    if (isHakima(empKey)) return "HAKIMA";
+    if (isFouzia(empKey)) return "FOUZIA";
+    if (isSouad(empKey)) return "SOUAD";
+    if (isEdrissia(empKey)) return "EDRISSIA";
+    return null;
+  }
+
+  // Hakima, Fouzia, Souad et Edrissia ne pointent pas : leur présence suit le planning
+  const isAutoPunch = empKey => getMenageMember(empKey) !== null;
+
+  // Heure d'arrivée automatique, ou "" (repos, service pas encore commencé, date hors planning)
+  function getAutoArrival(empKey, dateISO) {
+    if (!isAutoPunch(empKey) || String(dateISO) < "2026-10-05") return "";
+    const today = TimeService.currentDateStr();
+    if (dateISO > today) return "";
+    const hP = getMenagePlanningInfo(empKey, dateISO)?.hP || "";
+    if (dateISO === today && hP > TimeService.currentTimeHHMM()) return "";
+    return hP;
+  }
 
   function isMenageRole(empKey) {
     if (!empKey) return false;
     const e = equipeMap.get(empKey);
     if (e && (e.t === "menage" || e.t === "ménage")) return true;
-    return isHakima(empKey) || isFouzia(empKey) || isSouad(empKey) || isEdrissia(empKey);
+    return isAutoPunch(empKey);
   }
 
   function getMenagePlanningInfo(empKey, dateISO, currentHA = "") {
@@ -438,20 +474,16 @@ const TeamService = (() => {
     const soirTime = isWeekend ? "14:00" : "12:00";
 
     const weekKey = getMenageWeekKey(dateISO);
-    const weekData = MENAGE_PLANNING_DATA[weekKey];
+    const weekData = menagePlanning[weekKey];
     const daySchedule = weekData?.schedules?.find(s => s.day === dayName);
 
-    const hakima = isHakima(empKey);
-    const fouzia = !hakima && isFouzia(empKey);
-    const souadTeam = !hakima && !fouzia && (isSouad(empKey) || isEdrissia(empKey));
+    const member = getMenageMember(empKey);
 
     function matchShift(shiftText) {
-      if (!shiftText) return false;
-      const st = shiftText.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      if (hakima && st.includes("HAKIMA")) return true;
-      if (fouzia && st.includes("FOUZIA")) return true;
-      if (souadTeam && st.includes("SOUAD")) return true;
-      return false;
+      if (!member || !shiftText) return false;
+      const tokens = SecurityService.nameTokens(shiftText);
+      if (member === "EDRISSIA") return tokens.some(t => ["EDRISSIA", "EDDRISSIA", "IDRISSIA", "DRISSIA"].includes(t));
+      return tokens.includes(member);
     }
 
     let inMatin = false;
@@ -464,7 +496,7 @@ const TeamService = (() => {
 
     // Personne absente du planning fixe : le service est déduit de l'heure de POINTAGE,
     // jamais de l'heure à laquelle on consulte l'écran.
-    const isPlanned = hakima || fouzia || souadTeam;
+    const isPlanned = member !== null;
     if (!isPlanned) {
       const minCheck = TimeService.timeToMin(currentHA);
       if (minCheck !== null) {
@@ -541,6 +573,10 @@ const TeamService = (() => {
     listenerAttached = true;
     syncTodayGoogleSheets();
     if (typeof db !== "undefined" && db && typeof db.ref === "function") {
+      db.ref("settings/plannings/menage").on("value", snap => {
+        setMenagePlanning(snap.val());
+        if (onUpdate && equipeList.length) onUpdate(equipeList);
+      }, err => console.warn("Planning ménage Firebase illisible, copie locale utilisée:", err?.message));
       db.ref("settings/equipe").on("value", snap => {
         equipeList = normalizeSnapshot(snap.val());
         equipeMap = new Map();
@@ -562,6 +598,9 @@ const TeamService = (() => {
     getCuisinePlanning,
     getEffectiveHP,
     isPlannedOff,
+    isAutoPunch,
+    getAutoArrival,
+    setMenagePlanning,
     normalizeSnapshot,
     ensureTodayShifts,
     syncTodayGoogleSheets,

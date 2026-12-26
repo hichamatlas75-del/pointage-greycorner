@@ -154,6 +154,36 @@ const UIService = (() => {
     updateGpsUI({ text: "Localisation GPS…", dotState: "searching", canPunch: false, showRetry: false });
   }
 
+  // Ménage : pas de bouton, la présence suit le planning
+  function renderAutoBox(dStr, plan) {
+    const zone = document.getElementById("pointage-zone");
+    if (!zone) return;
+    const wrap = document.getElementById("btnMainWrap");
+    if (wrap) wrap.style.display = "none";
+    updateGpsUI({
+      text: "Pointage automatique",
+      textColor: "var(--emerald-neon)",
+      dotState: "ok",
+      canPunch: false,
+      showRetry: false
+    });
+    let box = document.getElementById("pointedBox");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "pointedBox";
+      zone.appendChild(box);
+    }
+    const off = !plan || plan.off || !plan.hP;
+    box.className = "pointed-box";
+    box.innerHTML = `
+      <div class="label-caps mb-1" style="color:var(--emerald-neon);letter-spacing:.15em">${off ? "Aujourd'hui" : (plan.inMatin ? "Service du matin" : "Service du soir")}</div>
+      <div class="pointed-time">${off ? "Repos" : escapeHtml(plan.hP)}</div>
+      <div style="font-size:12px;font-weight:700;margin-top:10px;color:var(--text-secondary)">${off ? "Aucun service prévu au planning." : "Rien à faire : votre présence suit le planning."}</div>
+      <div class="label-caps mt-2" style="font-size:9.5px;color:var(--text-secondary)">${escapeHtml(dStr)}</div>
+    `;
+    box.style.display = "block";
+  }
+
   // Fenêtre d'information simple (icône, titre, message, bouton OK)
   function showPopup(icon, title, message) {
     document.getElementById("infoPopup")?.remove();
@@ -292,6 +322,7 @@ const UIService = (() => {
     toast,
     showPopup,
     resetPunchZone,
+    renderAutoBox,
     updateGpsDot,
     setPunchButtonEnabled,
     showRetryGPS,
@@ -363,7 +394,10 @@ const AdminController = (() => {
       const pu = punchesMap[staffKey] || null;
       const pr = presencesMap[staffKey] || null;
 
-      const hA = pu?.hA || pr?.hA || "";
+      const isAuto = TeamService.isAutoPunch(staffKey);
+      const recordedHA = pu?.hA || pr?.hA || "";
+      const blocked = pr?.off === true || isExplicitMaladie(pr) || isExplicitMaladie(pu);
+      const hA = recordedHA || (isAuto && !blocked ? TeamService.getAutoArrival(staffKey, dStr) : "");
       const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, pr?.hP || pu?.hP || "", hA);
       const isMaladie = !hA && (isExplicitMaladie(pr) || isExplicitMaladie(pu));
       const isOff = !hA && !isMaladie && (pr?.off === true || (pr?.off !== false && TeamService.isPlannedOff(staffKey, dStr)));
@@ -395,7 +429,9 @@ const AdminController = (() => {
       // Ligne supérieure : Nom, Poste, Statut, Bouton Reset
       let statusBadge = "";
       if (hA) {
-        if (isLate) {
+        if (isAuto && !isLate) {
+          statusBadge = `<span class="admin-status-badge admin-status-ontime">✓ Auto (${escapeHtml(hA)})</span>`;
+        } else if (isLate) {
           if (lateMin <= 15) {
             statusBadge = `<span class="admin-status-badge admin-status-mild">⏰ +${lateMin}m (${escapeHtml(hA)})</span>`;
           } else {
@@ -411,6 +447,8 @@ const AdminController = (() => {
         statusBadge = `<span class="admin-status-badge admin-status-mild">🩺 Maladie</span>`;
       } else if (isOff) {
         statusBadge = `<span class="admin-status-badge admin-status-none">Repos</span>`;
+      } else if (isAuto) {
+        statusBadge = `<span class="admin-status-badge admin-status-none">Auto · prévue ${escapeHtml(effectiveHP)}</span>`;
       } else {
         statusBadge = `<span class="admin-status-badge admin-status-none">Non pointé</span>`;
       }

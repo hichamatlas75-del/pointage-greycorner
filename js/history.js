@@ -173,7 +173,9 @@ const HistoryService = (() => {
       const [, mm, dd] = iso.split("-").map(Number);
       const isMonday = (dt.getDay() === 1);
 
-      const hA = pu?.hA || pr?.hA || (StorageService.isPunchedLocal(iso, staffKey) ? StorageService.getPunchedTimeLocal(iso, staffKey) : "");
+      const isAuto = TeamService.isAutoPunch(staffKey);
+      const blocked = pr?.off === true || isExplicitMaladie(pr) || isExplicitMaladie(pu);
+      const hA = pu?.hA || pr?.hA || (isAuto ? (blocked ? "" : TeamService.getAutoArrival(staffKey, iso)) : "") || (!isAuto && StorageService.isPunchedLocal(iso, staffKey) ? StorageService.getPunchedTimeLocal(iso, staffKey) : "");
       const hP = TeamService.getEffectiveHP(staffKey, iso, pr?.hP || pu?.hP || "", hA);
       const isMaladie = (typeof isExplicitMaladie === "function") && (isExplicitMaladie(pr) || isExplicitMaladie(pu));
       const isOff = !isMaladie && (pr?.off === true || (!hA && pr?.off !== false && TeamService.isPlannedOff(staffKey, iso)));
@@ -196,7 +198,7 @@ const HistoryService = (() => {
           countLate++;
           totalLateMin += lateMin;
         }
-        if (isToday) {
+        if (isToday && !isAuto) {
           StorageService.setPunchedLocal(todayStr, staffKey, hA);
           UIService.renderPointedBox(hA, todayStr, { hasHP: Boolean(hP || isSec), isLate, lateMin });
         }
@@ -238,7 +240,7 @@ const HistoryService = (() => {
             <div class="histo-status histo-present">
               <span class="histo-dot" style="background:var(--green);box-shadow:0 0 5px rgba(16,185,129,.6)"></span>
               <span style="font-weight:900">${hA}</span>
-              ${(hP || isSec) ? `<span class="histo-ontime-badge">À l'heure 😊👍</span>` : ""}
+              ${(hP || isSec) ? `<span class="histo-ontime-badge">${isAuto ? "Auto ✓" : "À l'heure 😊👍"}</span>` : ""}
             </div>`;
         }
       } else if (isMaladie) {
@@ -258,7 +260,7 @@ const HistoryService = (() => {
         statusHTML = `
           <div class="histo-status histo-absent">
             <span class="histo-dot" style="background:rgba(232,233,239,.18)"></span>
-            ${isToday ? "Pas encore pointé" : absentLabel}
+            ${isToday && isAuto ? `Auto à ${hP}` : isToday ? "Pas encore pointé" : absentLabel}
           </div>`;
       }
 

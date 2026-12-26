@@ -120,6 +120,12 @@ const PunchController = (() => {
 
     UIService.setPunchButtonEnabled(false);
 
+    // Ménage : pointage automatique, jamais manuel
+    if (TeamService.isAutoPunch(staffKey)) {
+      await refreshToday(staffKey);
+      return;
+    }
+
     // 1. Vérification locale
     if (StorageService.isPunchedLocal(dStr, staffKey)) {
       const localTime = StorageService.getPunchedTimeLocal(dStr, staffKey);
@@ -287,6 +293,14 @@ const PunchController = (() => {
   // État du jour à l'ouverture et à chaque changement de jour
   async function refreshToday(staffKey) {
     const dStr = TimeService.currentDateStr();
+    if (TeamService.isAutoPunch(staffKey)) {
+      const plan = TeamService.getMenagePlanningInfo(staffKey, dStr);
+      UIService.renderAutoBox(dStr, plan);
+      const { punch, presence } = await readToday(staffKey, dStr).catch(() => ({ punch: null, presence: null }));
+      if (isExplicitMaladie(presence) || isExplicitMaladie(punch)) UIService.renderMaladieBox(dStr);
+      else if (presence?.off === true) UIService.renderAutoBox(dStr, { off: true });
+      return;
+    }
     if (StorageService.isPunchedLocal(dStr, staffKey)) {
       UIService.renderPointedBox(StorageService.getPunchedTimeLocal(dStr, staffKey), dStr);
       return;
