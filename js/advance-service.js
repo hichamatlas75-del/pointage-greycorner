@@ -221,7 +221,9 @@ const AdvanceService = {
 
     const monthKey = this.getCurrentMonthKey();
     this._monthKey = monthKey;
-    const ref = db.ref(`avances/${monthKey}`);
+    // CONFIDENTIALITÉ : uniquement les demandes de ce collaborateur.
+    // Le tri côté serveur exige ".indexOn": "empKey" sur avances/$mois dans les règles Firebase.
+    const ref = db.ref(`avances/${monthKey}`).orderByChild("empKey").equalTo(this._empKey);
     this._listenerRef = ref;
 
     this._listenerCallback = (snapshot) => {
@@ -541,7 +543,8 @@ const AdvanceService = {
         : new Date().toISOString().slice(0, 10);
 
       // Vérification serveur anti-doublon avant écriture (bloque si EN_ATTENTE ou VALIDEE existe déjà)
-      const snap = await db.ref(`avances/${monthKey}`).once("value");
+      const snap = await withTimeout(
+        db.ref(`avances/${monthKey}`).orderByChild("empKey").equalTo(this._empKey).once("value"), 8000);
       const existingData = snap.val() || {};
       const alreadyActiveOrGranted = Object.values(existingData).some(
         (r) => r && r.empKey === this._empKey && (r.statut === "EN_ATTENTE" || r.statut === "VALIDEE")
@@ -566,7 +569,14 @@ const AdvanceService = {
         traiteLe: null
       };
 
-      await db.ref(`avances/${monthKey}`).push(payload);
+      try {
+        await db.ref(`avances/${monthKey}`).push(payload);
+      } catch (pushErr) {
+        // Si les règles Firebase refusent le CIN, la demande part quand même sans lui
+        if (!payload.cin || !/permission/i.test(`${pushErr?.code} ${pushErr?.message}`)) throw pushErr;
+        console.warn("[AdvanceService] CIN refusé par les règles, envoi sans CIN");
+        await db.ref(`avances/${monthKey}`).push({ ...payload, cin: null });
+      }
 
       this.closeModal();
       if (typeof UIService !== "undefined") {

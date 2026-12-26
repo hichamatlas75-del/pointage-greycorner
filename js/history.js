@@ -16,7 +16,7 @@ const HistoryService = (() => {
   function calculateLateMinutes(hP, hA, empKey, dateISO = "") {
     if (!hA) return 0;
     const scheduled = (typeof TeamService !== "undefined" && TeamService.getEffectiveHP)
-      ? TeamService.getEffectiveHP(empKey, dateISO || (typeof TimeService !== "undefined" ? TimeService.currentDateStr() : ""), hP)
+      ? TeamService.getEffectiveHP(empKey, dateISO || (typeof TimeService !== "undefined" ? TimeService.currentDateStr() : ""), hP, hA)
       : hP;
     if (!scheduled) return 0;
     const toMin = (typeof TimeService !== "undefined" && TimeService.timeToMin)
@@ -64,7 +64,29 @@ const HistoryService = (() => {
     return dates;
   }
 
+  // Replace l'historique sur le mois en cours (changement de jour)
+  function goToToday() {
+    const [y, m] = TimeService.currentDateStr().split("-").map(Number);
+    currentDate = new Date(y, m - 1, 1);
+  }
+
+  function showLoadError(list) {
+    list.innerHTML = `
+      <div style="text-align:center;padding:18px 16px;font-size:12px;line-height:1.5;color:#fca5a5">
+        ⚠️ Historique indisponible (réseau ou droits d'accès).<br>
+        <button type="button" class="btn-gps-retry" style="display:block">🔄 Réessayer</button>
+      </div>`;
+    list.querySelector("button").addEventListener("click", () => loadHistorique());
+    ["kpiPresentCount", "kpiLateCount", "kpiTotalLateMin", "kpiOffCount"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = "–";
+    });
+  }
+
+  let loadSeq = 0; // Ignore les réponses périmées si l'on change vite de mois
+
   async function loadHistorique(staffKey) {
+    const seq = ++loadSeq;
     if (!staffKey) {
       const sel = (typeof StorageService !== "undefined") ? StorageService.getSelectedStaff() : null;
       if (sel && typeof SecurityService !== "undefined") staffKey = SecurityService.keyStaff(sel);
@@ -99,63 +121,42 @@ const HistoryService = (() => {
     if (btnPrev) btnPrev.disabled = (mode === "7d");
 
     let dates = [];
-    let minDate = "";
-    let maxDate = "";
-
     if (mode === "7d") {
       dates = getLast7Dates();
-      minDate = dates[dates.length - 1].iso;
-      maxDate = dates[0].iso;
     } else {
       dates = getMonthDates(currentYear, currentMonth);
-      const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
-      minDate = `${currentYear}-${String(currentMonth + 1).padStart(2, "0")}-01`;
-      maxDate = `${currentYear}-${String(currentMonth + 1).padStart(2, "0")}-${String(daysInMonth).padStart(2, "0")}`;
     }
 
     const isSec = TeamService.isSecuriteRole(staffKey);
-    let punchesMap = {};
-    let presencesMap = {};
-    let motifsMap = {};
 
-    function getStaffRecord(dayMap, key) {
-      if (!dayMap || typeof dayMap !== "object") return null;
-      if (dayMap[key]) return dayMap[key];
-      const clean = SecurityService.keyStaff(key);
-      if (dayMap[clean]) return dayMap[clean];
-      const simple = StaffPhotoService.normalize(key);
-      for (const k of Object.keys(dayMap)) {
-        if (SecurityService.keyStaff(k) === clean || StaffPhotoService.normalize(k) === simple) {
-          return dayMap[k];
-        }
-      }
-      return null;
-    }
+    // CONFIDENTIALITÉ : on lit uniquement les lignes du collaborateur, jamais celles de l'équipe.
+    // Deux écritures possibles de sa clé (avec ou sans tirets/accents).
+    const keys = Array.from(new Set([staffKey, StaffPhotoService.normalize(staffKey)]));
+    const readOwn = async node => {
+      const map = {};
+      await Promise.all(dates.map(async ({ iso }) => {
+        const snaps = await Promise.all(keys.map(k => db.ref(`${node}/${iso}/${k}`).once("value")));
+        const found = snaps.map(s => s.val()).find(v => v !== null && v !== undefined);
+        if (found !== undefined) map[iso] = found;
+      }));
+      return map;
+    };
 
-    try {
-      const [punchRes, presRes, motifRes] = await Promise.allSettled([
-        db.ref("punches").orderByKey().startAt(minDate).endAt(maxDate).once("value"),
-        db.ref("presences").orderByKey().startAt(minDate).endAt(maxDate).once("value"),
-        db.ref("broadcast/motifs").orderByKey().startAt(minDate).endAt(maxDate).once("value")
-      ]);
-      if (punchRes.status === "fulfilled" && punchRes.value) punchesMap = punchRes.value.val() || {};
-      if (presRes.status === "fulfilled" && presRes.value) presencesMap = presRes.value.val() || {};
-      if (motifRes.status === "fulfilled" && motifRes.value) motifsMap = motifRes.value.val() || {};
-    } catch (e) {
-      const snaps = await Promise.all(
-        dates.map(async ({ iso }) => {
-          const [pu, pr] = await Promise.all([
-            db.ref(`punches/${iso}`).once("value").then(s => getStaffRecord(s.val(), staffKey)).catch(() => null),
-            db.ref(`presences/${iso}`).once("value").then(s => getStaffRecord(s.val(), staffKey)).catch(() => null)
-          ]);
-          return { iso, pu, pr };
-        })
-      );
-      snaps.forEach(({ iso, pu, pr }) => {
-        if (pu) punchesMap[iso] = { [staffKey]: pu };
-        if (pr) presencesMap[iso] = { [staffKey]: pr };
-      });
+    const [punchRes, presRes, motifRes] = await Promise.allSettled(
+      ["punches", "presences", "broadcast/motifs"].map(node => withTimeout(readOwn(node), 10000))
+    );
+    if (seq !== loadSeq) return;
+    if (punchRes.status === "rejected") {
+      console.warn("Historique illisible:", punchRes.reason);
+      if (loading) loading.textContent = "";
+      showLoadError(list);
+      return;
     }
+    const punchesMap = punchRes.value;
+    const presencesMap = presRes.status === "fulfilled" ? presRes.value : {};
+    const motifsMap = motifRes.status === "fulfilled" ? motifRes.value : {};
+    // Sans les présences RH, on ne peut pas affirmer qu'un jour sans pointage est une absence
+    const absentLabel = presRes.status === "fulfilled" ? "Absent" : "Non pointé";
 
     if (loading) loading.textContent = "";
     const frag = document.createDocumentFragment();
@@ -166,18 +167,16 @@ const HistoryService = (() => {
     let countOff = 0;
 
     dates.forEach(({ iso, dd: dt }) => {
-      const pu = getStaffRecord(punchesMap[iso], staffKey);
-      const pr = getStaffRecord(presencesMap[iso], staffKey);
+      const pu = punchesMap[iso] || null;
+      const pr = presencesMap[iso] || null;
 
       const [, mm, dd] = iso.split("-").map(Number);
       const isMonday = (dt.getDay() === 1);
 
-      const cuisinePlan = TeamService.getCuisinePlanning(staffKey, iso);
-      const menagePlan = TeamService.getMenagePlanningInfo ? TeamService.getMenagePlanningInfo(staffKey, iso) : null;
       const hA = pu?.hA || pr?.hA || (StorageService.isPunchedLocal(iso, staffKey) ? StorageService.getPunchedTimeLocal(iso, staffKey) : "");
-      const hP = TeamService.getEffectiveHP(staffKey, iso, pr?.hP || pu?.hP || "");
+      const hP = TeamService.getEffectiveHP(staffKey, iso, pr?.hP || pu?.hP || "", hA);
       const isMaladie = (typeof isExplicitMaladie === "function") && (isExplicitMaladie(pr) || isExplicitMaladie(pu));
-      const isOff = !isMaladie && (pr?.off === true || (isSec && isMonday && !hA) || (!hA && cuisinePlan?.off && pr?.off !== false) || (!hA && menagePlan?.off && pr?.off !== false));
+      const isOff = !isMaladie && (pr?.off === true || (!hA && pr?.off !== false && TeamService.isPlannedOff(staffKey, iso)));
 
       let lateMin = 0;
       if (hA && hP) {
@@ -259,11 +258,11 @@ const HistoryService = (() => {
         statusHTML = `
           <div class="histo-status histo-absent">
             <span class="histo-dot" style="background:rgba(232,233,239,.18)"></span>
-            ${isToday ? "Pas encore pointé" : "Absent"}
+            ${isToday ? "Pas encore pointé" : absentLabel}
           </div>`;
       }
 
-      const moRaw = motifsMap?.[iso]?.[staffKey];
+      const moRaw = motifsMap[iso];
       const moVal = typeof moRaw === "string" ? moRaw : (moRaw?.motif || moRaw?.reason || "");
       const motif = (pu?.motif || pr?.motif || moVal || "").trim();
 
@@ -349,6 +348,7 @@ const HistoryService = (() => {
 
   return {
     loadHistorique,
+    goToToday,
     calculateLateMinutes,
     initControls
   };

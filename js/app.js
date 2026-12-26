@@ -44,12 +44,66 @@ const PunchController = (() => {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 6000);
-      await fetch(url, { cache: "no-store", signal: ctrl.signal });
+      await fetch(url, { cache: "no-store", signal: ctrl.signal, keepalive: true });
       clearTimeout(t);
     } catch (e) {}
   }
 
+  let busy = false; // Un seul pointage à la fois
+
+  function announceAlreadyPunched(staffKey, dStr, hA, presHP) {
+    StorageService.setPunchedLocal(dStr, staffKey, hA);
+    FeedbackService.trigger("success");
+    UIService.toast("Déjà pointé aujourd'hui ✅");
+    renderServerPunch(staffKey, dStr, hA, presHP);
+    HistoryService.loadHistorique(staffKey);
+  }
+
+  function renderServerPunch(staffKey, dStr, hA, presHP) {
+    const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, presHP || "", hA);
+    const lateMin = effectiveHP ? HistoryService.calculateLateMinutes(effectiveHP, hA, staffKey, dStr) : 0;
+    UIService.renderPointedBox(hA, dStr, { hasHP: Boolean(effectiveHP), isLate: lateMin > 0, lateMin });
+  }
+
+  // Lit le pointage et la présence RH du jour. Lève une erreur TIMEOUT si le réseau ne répond pas ;
+  // une lecture simplement refusée est traitée comme une absence de donnée.
+  async function readToday(staffKey, dStr) {
+    const [pu, pr] = await withTimeout(Promise.allSettled([
+      db.ref(`punches/${dStr}/${staffKey}`).once("value"),
+      db.ref(`presences/${dStr}/${staffKey}`).once("value")
+    ]), 8000);
+    return {
+      punch: pu.status === "fulfilled" ? pu.value.val() : null,
+      presence: pr.status === "fulfilled" ? pr.value.val() : null
+    };
+  }
+
+  function showNotSaved(toastMsg, statusMsg) {
+    FeedbackService.trigger("error");
+    UIService.toast(toastMsg);
+    UIService.updateGpsUI({
+      text: statusMsg,
+      textColor: "var(--coral-electric)",
+      dotState: "bad",
+      canPunch: true, // Permet de réessayer : le GPS est de toute façon revérifié à chaque appui
+      showRetry: false
+    });
+  }
+
   async function handlePunch() {
+    if (busy) return;
+    busy = true;
+    try {
+      await runPunch();
+    } catch (e) {
+      console.error("[Pointage] Erreur inattendue:", e);
+      showNotSaved("Erreur : pointage NON enregistré ❌", "Non enregistré — réessayez");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function runPunch() {
     FeedbackService.trigger("tap");
 
     const selected = StorageService.getSelectedStaff();
@@ -76,34 +130,24 @@ const PunchController = (() => {
     }
 
     // 2. Vérification sur Firebase (cas reconnexion ou saisie gérant)
+    let today;
     try {
-      const [punchSnap, presSnap] = await Promise.all([
-        db.ref(`punches/${dStr}/${staffKey}`).once("value"),
-        db.ref(`presences/${dStr}/${staffKey}`).once("value")
-      ]);
-      const pVal = punchSnap.val();
-      const prVal = presSnap.val();
-      if (typeof isExplicitMaladie === "function" && (isExplicitMaladie(prVal) || isExplicitMaladie(pVal))) {
-        FeedbackService.trigger("error");
-        UIService.toast("Arrêt Maladie déclaré aujourd'hui 🩺");
-        UIService.renderMaladieBox(dStr);
-        return;
-      }
-
-      const existingHA = pVal?.hA || prVal?.hA || null;
-
-      if (existingHA) {
-        StorageService.setPunchedLocal(dStr, staffKey, existingHA);
-        FeedbackService.trigger("success");
-        UIService.toast("Déjà pointé aujourd'hui ✅");
-        const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, prVal?.hP || "");
-        const chkHasHP = Boolean(effectiveHP);
-        const chkLateMin = chkHasHP ? HistoryService.calculateLateMinutes(effectiveHP, existingHA, staffKey, dStr) : 0;
-        UIService.renderPointedBox(existingHA, dStr, { hasHP: chkHasHP, isLate: chkLateMin > 0, lateMin: chkLateMin });
-        HistoryService.loadHistorique(staffKey);
-        return;
-      }
-    } catch (e) {}
+      today = await readToday(staffKey, dStr);
+    } catch (e) {
+      showNotSaved("Pas de réseau : pointage NON enregistré 📡", "Pas de réseau — réessayez");
+      return;
+    }
+    if (isExplicitMaladie(today.presence) || isExplicitMaladie(today.punch)) {
+      FeedbackService.trigger("error");
+      UIService.toast("Arrêt Maladie déclaré aujourd'hui 🩺");
+      UIService.renderMaladieBox(dStr);
+      return;
+    }
+    const existingHA = today.punch?.hA || today.presence?.hA || null;
+    if (existingHA) {
+      announceAlreadyPunched(staffKey, dStr, existingHA, today.presence?.hP);
+      return;
+    }
 
     // 3. Contrôle GPS EN DIRECT (Anti-Triche & Vérification immédiate sur place)
     UIService.toast("Vérification GPS en direct… 🛰️");
@@ -116,142 +160,56 @@ const PunchController = (() => {
 
     UIService.setPunchButtonEnabled(false);
 
-    let hasHP = false;
-    let retard = false;
-    let retardMin = 0;
-    let effectiveHP = "";
+    // 4. Calcul du retard
+    await TeamService.ensureTodayShifts(staffKey);
+    const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, today.presence?.hP || "", hA);
+    const hasHP = Boolean(effectiveHP);
+    const retardMin = hasHP ? HistoryService.calculateLateMinutes(effectiveHP, hA, staffKey, dStr) : 0;
+    const retard = retardMin > 0;
 
-    try {
-      const presSnap = await db.ref(`presences/${dStr}/${staffKey}`).once("value");
-      const presVal = presSnap.val();
-      effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, presVal?.hP || "");
-      if (effectiveHP) {
-        hasHP = true;
-        const lm = HistoryService.calculateLateMinutes(effectiveHP, hA, staffKey, dStr);
-        if (lm > 0) {
-          retard = true;
-          retardMin = lm;
-        }
-      }
-    } catch (e) {}
-
-    // OPTION 2 : Demande d'explication facultative UNIQUEMENT si retard > 15 minutes
-    let motif = "";
-    if (retard && retardMin > 15) {
-      motif = await new Promise(resolve => {
-        UIService.showLateReasonModal({
-          retardMin,
-          effectiveHP,
-          hA,
-          onSubmit: reason => resolve(reason || ""),
-          onSkip: () => resolve("")
-        });
-      });
-    }
-
-    UIService.toast("Enregistrement en cours… ⏳");
-
+    // 5. Enregistrement IMMÉDIAT, avant toute question à l'employé.
     // Schéma exact et strict conforme aux règles de sécurité Firebase Database
-    const cleanMotif = String(motif || "").trim();
-    const payload = {
+    UIService.toast("Enregistrement en cours… ⏳");
+    const saving = db.ref(`punches/${dStr}/${staffKey}`).set({
       empKey: staffKey,
       hA: String(hA),
-      retard: Boolean(retard),
-      retardMin: Number(retardMin) || 0,
+      retard,
+      retardMin,
       timestamp: Number(ts)
-    };
-    if (cleanMotif) {
-      payload.motif = cleanMotif;
-    }
-    // Position GPS validée avec succès en direct (coordonnées vérifiées sur place)
-
+    });
     try {
-      await db.ref(`punches/${dStr}/${staffKey}`).set(payload);
-    } catch (e) {
-      console.warn("Firebase Punch write caught, attempting payload without motif:", e);
       try {
-        const payloadNoMotif = {
-          empKey: staffKey,
-          hA: String(hA),
-          retard: Boolean(retard),
-          retardMin: Number(retardMin) || 0,
-          timestamp: Number(ts)
-        };
-        await db.ref(`punches/${dStr}/${staffKey}`).set(payloadNoMotif);
-      } catch (errStd) {
-        console.warn("Firebase standard punch write failed, attempting fallback:", errStd);
-        try {
-          const fallbackPayload = {
-            empKey: staffKey,
-            hA: String(hA),
-            retard: false,
-            retardMin: 0,
-            timestamp: Number(ts)
-          };
-          await db.ref(`punches/${dStr}/${staffKey}`).set(fallbackPayload);
-        } catch (errFallback) {
-          console.error("Firebase fallback write also failed:", errFallback);
-          try {
-            const [pCheck, prCheck] = await Promise.all([
-              db.ref(`punches/${dStr}/${staffKey}`).once("value"),
-              db.ref(`presences/${dStr}/${staffKey}`).once("value")
-            ]);
-            const serverHA = pCheck.val()?.hA || prCheck.val()?.hA || null;
-            if (serverHA) {
-              StorageService.setPunchedLocal(dStr, staffKey, serverHA);
-              FeedbackService.trigger("success");
-              UIService.toast("Déjà pointé aujourd'hui ✅");
-              const prV = prCheck.val();
-              const effHP = TeamService.getEffectiveHP(staffKey, dStr, prV?.hP || "");
-              const chkHasHP = Boolean(effHP);
-              const chkLateMin = chkHasHP ? HistoryService.calculateLateMinutes(effHP, serverHA, staffKey, dStr) : 0;
-              UIService.renderPointedBox(serverHA, dStr, { hasHP: chkHasHP, isLate: chkLateMin > 0, lateMin: chkLateMin });
-              HistoryService.loadHistorique(staffKey);
-              return;
-            }
-          } catch (errCheck) {}
-
-          const errDetail = e?.code || e?.message || "Erreur de connexion";
-          FeedbackService.trigger("error");
-          UIService.toast(`Erreur Firebase (${errDetail}) ❌`);
-          UIService.setPunchButtonEnabled(GpsService.getState() === "ok");
-          UIService.showRetryGPS(GpsService.getState() !== "ok");
-          return;
-        }
-      }
-    }
-
-    // Enregistrement multi-points du motif (broadcast/motifs et punches/motif)
-    if (cleanMotif) {
-      let motifSaved = false;
-      // 1. broadcast/motifs/${dStr}/${staffKey}
-      try {
-        await db.ref(`broadcast/motifs/${dStr}/${staffKey}`).set({
-          empKey: staffKey,
-          motif: cleanMotif,
-          hA: String(hA),
-          retardMin: Number(retardMin) || 0,
-          timestamp: Number(ts)
+        await withTimeout(saving, 10000);
+      } catch (e) {
+        if (e?.code !== "TIMEOUT") throw e;
+        // L'écriture reste en file dans Firebase et part au retour du réseau, avec l'heure d'arrivée
+        // d'origine. Le bouton reste donc bloqué : réappuyer enregistrerait une heure plus tardive.
+        FeedbackService.trigger("error");
+        UIService.updateGpsUI({
+          text: "Réseau coupé — gardez l'app ouverte",
+          textColor: "var(--amber-electric)",
+          dotState: "searching",
+          canPunch: false,
+          showRetry: false
         });
-        motifSaved = true;
-      } catch (errMotifObj) {
-        console.warn("Écriture motif broadcast objet ignorée, repli chaîne simple:", errMotifObj);
-        try {
-          await db.ref(`broadcast/motifs/${dStr}/${staffKey}`).set(cleanMotif);
-          motifSaved = true;
-        } catch (errMotifStr) {}
+        UIService.showPopup("📡", "Pointage en attente",
+          `Votre arrivée de ${hA} n'est PAS encore enregistrée.\nGardez l'application ouverte : elle sera envoyée dès le retour du réseau.`);
+        await saving;
+        document.getElementById("infoPopup")?.remove();
       }
-
-      // 2. punches/${dStr}/${staffKey}/motif
-      try {
-        await db.ref(`punches/${dStr}/${staffKey}/motif`).set(cleanMotif);
-        motifSaved = true;
-      } catch (errPunchMotif) {}
-
-      if (!motifSaved) {
-        console.error("Motif NON enregistré : règles Firebase à publier (broadcast/motifs).");
-        UIService.toast("⚠️ Motif non transmis au gérant (règles Firebase)");
+    } catch (e) {
+      // Écriture refusée : peut-être déjà pointé depuis un autre appareil ou par le gérant
+      console.error("Écriture du pointage refusée:", e);
+      document.getElementById("infoPopup")?.remove();
+      const now = await readToday(staffKey, dStr).catch(() => null);
+      const serverHA = now?.punch?.hA || now?.presence?.hA || null;
+      if (serverHA) {
+        announceAlreadyPunched(staffKey, dStr, serverHA, now.presence?.hP);
+        return;
       }
+      // Jamais de repli « sans retard » : mieux vaut une erreur visible qu'une donnée fausse
+      showNotSaved(`Pointage NON enregistré (${e?.code || e?.message || "erreur"}) ❌`, "Non enregistré — réessayez");
+      return;
     }
 
     StorageService.setPunchedLocal(dStr, staffKey, hA);
@@ -270,18 +228,84 @@ const PunchController = (() => {
       UIService.toast("Pointage validé avec succès ✅");
     }
     UIService.renderPointedBox(hA, dStr, { hasHP, isLate: retard, lateMin: retardMin });
-    HistoryService.loadHistorique(staffKey);
 
-    sendToSheetBackground({
-      date: dStr,
-      empNode: selected || Config.endpoints.empNodeDefault,
-      empKey: staffKey,
-      hA,
-      retard,
-      retardMin,
-      motif,
-      timestamp: ts
-    });
+    // Envoi unique vers Google Sheets : après le motif, ou à la fermeture de l'app
+    let sheetSent = false;
+    const sendSheet = motif => {
+      if (sheetSent) return;
+      sheetSent = true;
+      sendToSheetBackground({
+        date: dStr,
+        empNode: selected || Config.endpoints.empNodeDefault,
+        empKey: staffKey,
+        hA,
+        retard,
+        retardMin,
+        motif,
+        timestamp: ts
+      });
+    };
+
+    // 6. Explication facultative UNIQUEMENT si retard > 15 minutes (le pointage est déjà enregistré)
+    let motif = "";
+    if (retardMin > 15) {
+      const onPageHide = () => sendSheet("");
+      window.addEventListener("pagehide", onPageHide);
+      motif = await new Promise(resolve => {
+        UIService.showLateReasonModal({
+          retardMin,
+          effectiveHP,
+          hA,
+          onSubmit: reason => resolve(String(reason || "").trim()),
+          onSkip: () => resolve("")
+        });
+      });
+      window.removeEventListener("pagehide", onPageHide);
+      if (motif) await saveMotif({ dStr, staffKey, motif, hA, retardMin, ts });
+    }
+    sendSheet(motif);
+    HistoryService.loadHistorique(staffKey);
+  }
+
+  // Enregistrement multi-points du motif (broadcast/motifs et punches/motif)
+  async function saveMotif({ dStr, staffKey, motif, hA, retardMin, ts }) {
+    const write = (path, value) => withTimeout(db.ref(path).set(value), 8000).then(() => true, () => false);
+    const path = `broadcast/motifs/${dStr}/${staffKey}`;
+    const [inBroadcast, inPunch] = await Promise.all([
+      write(path, { empKey: staffKey, motif, hA: String(hA), retardMin, timestamp: Number(ts) })
+        .then(ok => ok || write(path, motif)),
+      write(`punches/${dStr}/${staffKey}/motif`, motif)
+    ]);
+    if (inBroadcast || inPunch) {
+      UIService.toast("Motif transmis à la direction ✅");
+    } else {
+      console.error("Motif NON enregistré : réseau ou règles Firebase (broadcast/motifs).");
+      UIService.toast("⚠️ Motif non transmis (votre pointage est bien enregistré)");
+    }
+  }
+
+  // État du jour à l'ouverture et à chaque changement de jour
+  async function refreshToday(staffKey) {
+    const dStr = TimeService.currentDateStr();
+    if (StorageService.isPunchedLocal(dStr, staffKey)) {
+      UIService.renderPointedBox(StorageService.getPunchedTimeLocal(dStr, staffKey), dStr);
+      return;
+    }
+    // Vérification directe sur Firebase (cas déconnexion/reconnexion ou saisie gérant)
+    const today = await readToday(staffKey, dStr).catch(() => ({ punch: null, presence: null }));
+    if (busy) return;
+    // Détection & blocage prioritaire si arrêt maladie validé par RH
+    if (isExplicitMaladie(today.presence) || isExplicitMaladie(today.punch)) {
+      UIService.renderMaladieBox(dStr);
+      return;
+    }
+    const serverTime = today.punch?.hA || today.presence?.hA || null;
+    if (serverTime) {
+      StorageService.setPunchedLocal(dStr, staffKey, serverTime);
+      renderServerPunch(staffKey, dStr, serverTime, today.presence?.hP);
+    } else {
+      GpsService.checkGPS(false);
+    }
   }
 
   function init() {
@@ -304,6 +328,10 @@ const PunchController = (() => {
       wrap.addEventListener("click", (e) => {
         const b = document.getElementById("btn");
         if (b && b.disabled) {
+          if (busy) {
+            UIService.toast("Pointage en cours, patientez… ⏳");
+            return;
+          }
           FeedbackService.trigger("error");
           UIService.toast("Validation GPS en cours ou hors zone 📍");
         }
@@ -311,7 +339,7 @@ const PunchController = (() => {
     }
   }
 
-  return { init };
+  return { init, refreshToday, isBusy: () => busy };
 })();
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -457,6 +485,26 @@ const App = (() => {
     });
   }
 
+  // L'app reste souvent ouverte plusieurs jours : au changement de date, on repart sur un écran neuf
+  let displayedDay = "";
+  function checkDayChange() {
+    const today = TimeService.currentDateStr();
+    if (!displayedDay) { displayedDay = today; return; }
+    if (today === displayedDay || PunchController.isBusy()) return;
+    displayedDay = today;
+
+    HistoryService.goToToday();
+    TeamService.syncTodayGoogleSheets();
+    const selected = StorageService.getSelectedStaff();
+    if (!selected || !AdminController.getRole()) return;
+    const staffKey = SecurityService.keyStaff(selected);
+    UIService.resetPunchZone();
+    PunchController.refreshToday(staffKey);
+    HistoryService.loadHistorique(staffKey);
+    const member = TeamService.getEquipeList().find(e => SecurityService.keyStaff(e.n) === staffKey);
+    AdvanceService.bindEmployee(staffKey, selected, member || null);
+  }
+
   function setupEventHandlers() {
     // Toggle formulaire de login avec focus ergonomique
     document.getElementById("btnShowLogin")?.addEventListener("click", () => {
@@ -524,15 +572,8 @@ const App = (() => {
           console.warn("[Auth] Lecture rôle users:", dbErr);
         }
 
-        // Secours d'attribution de rôle si le réseau RTDB est retardé
-        if (!role && email) {
-          const normEmail = email.toLowerCase();
-          if (normEmail.includes("hicham") || normEmail.includes("gerant") || normEmail.includes("admin")) {
-            role = "gerant";
-          } else {
-            role = "equipe";
-          }
-        }
+        // SÉCURITÉ : rôle illisible → accès Équipe, jamais Gérant. Le rôle réel est relu au rechargement.
+        if (!role) role = "equipe";
 
         if (role !== "gerant" && role !== "equipe") {
           await auth.signOut();
@@ -585,8 +626,8 @@ const App = (() => {
           StorageService.clearSelectedStaff();
           UIService.toast("Appareil réinitialisé (Gérant) ✅");
           setTimeout(() => location.reload(), 300);
-          return;
         }
+        return;
       }
 
       // 1. Vérification du verrouillage temporel anti-brute-force
@@ -653,8 +694,15 @@ const App = (() => {
     }
     setupEventHandlers();
 
+    checkDayChange();
+    setInterval(checkDayChange, 30000);
+    window.addEventListener("pageshow", checkDayChange);
+    window.addEventListener("focus", checkDayChange);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) checkDayChange(); });
+
     auth.onAuthStateChanged(async user => {
       try {
+        let roleTimedOut = false;
         if (!user) {
           AdminController.setRole(null);
           if (typeof AdvanceService !== "undefined") AdvanceService.detachListener();
@@ -664,26 +712,16 @@ const App = (() => {
         }
 
         let role = null;
+        const roleRead = db.ref("users/" + user.uid).once("value");
         try {
-          const snapTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error("SNAP_TIMEOUT")), 5000));
-          const snap = await Promise.race([
-            db.ref("users/" + user.uid).once("value"),
-            snapTimeout
-          ]);
-          role = snap ? snap.val() : null;
+          role = (await withTimeout(roleRead, 5000)).val();
         } catch (snapErr) {
+          roleTimedOut = snapErr?.code === "TIMEOUT";
           console.warn("[Auth] Erreur lecture rôle snapshot:", snapErr);
         }
 
-        // Secours si lecture rôle en attente
-        if (!role && user.email) {
-          const normEmail = user.email.toLowerCase();
-          if (normEmail.includes("hicham") || normEmail.includes("gerant") || normEmail.includes("admin")) {
-            role = "gerant";
-          } else {
-            role = "equipe";
-          }
-        }
+        // SÉCURITÉ : le rôle vient uniquement de users/{uid}, jamais de l'adresse email
+        if (!role) role = "equipe";
 
         if (role !== "gerant" && role !== "equipe") {
           await auth.signOut();
@@ -698,6 +736,19 @@ const App = (() => {
         showLoggedUI(role);
         showPinBlockIfNeeded();
         AdminController.attachBroadcastListener();
+
+        // Réseau lent : dès que le vrai rôle arrive, le gérant retrouve ses droits
+        if (roleTimedOut) {
+          roleRead.then(snap => {
+            if (snap.val() !== "gerant") return;
+            role = "gerant";
+            AdminController.setRole(role);
+            document.getElementById("roleLabel").textContent = "Gérant";
+            if (StorageService.getSelectedStaff()) {
+              document.getElementById("btnSwitchStaff")?.classList.remove("hidden");
+            }
+          }).catch(() => {});
+        }
 
         TeamService.attachListener(equipeList => {
           const selected = StorageService.getSelectedStaff();
@@ -746,38 +797,7 @@ const App = (() => {
           const badgeEl = document.getElementById("userRoleBadge");
           if (badgeEl) badgeEl.textContent = roleName;
 
-          const dStr = TimeService.currentDateStr();
-          if (StorageService.isPunchedLocal(dStr, staffKey)) {
-            UIService.renderPointedBox(StorageService.getPunchedTimeLocal(dStr, staffKey), dStr);
-          } else {
-            // Vérification directe sur Firebase (cas déconnexion/reconnexion ou saisie gérant)
-            Promise.allSettled([
-              db.ref(`punches/${dStr}/${staffKey}`).once("value"),
-              db.ref(`presences/${dStr}/${staffKey}`).once("value")
-            ]).then(([pRes, prRes]) => {
-              const pVal = pRes.status === "fulfilled" ? pRes.value?.val() : null;
-              const prVal = prRes.status === "fulfilled" ? prRes.value?.val() : null;
-              // Détection & blocage prioritaire si arrêt maladie validé par RH
-              if (typeof isExplicitMaladie === "function" && (isExplicitMaladie(prVal) || isExplicitMaladie(pVal))) {
-                UIService.renderMaladieBox(dStr);
-                return;
-              }
-
-              const serverTime = pVal?.hA || prVal?.hA || null;
-
-              if (serverTime) {
-                StorageService.setPunchedLocal(dStr, staffKey, serverTime);
-                const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, prVal?.hP || "");
-                const chkHasHP = Boolean(effectiveHP);
-                const chkLateMin = chkHasHP ? HistoryService.calculateLateMinutes(effectiveHP, serverTime, staffKey, dStr) : 0;
-                UIService.renderPointedBox(serverTime, dStr, { hasHP: chkHasHP, isLate: chkLateMin > 0, lateMin: chkLateMin });
-              } else {
-                GpsService.checkGPS(false);
-              }
-            }).catch(() => {
-              GpsService.checkGPS(false);
-            });
-          }
+          PunchController.refreshToday(staffKey);
           HistoryService.loadHistorique(staffKey);
           if (typeof AdvanceService !== "undefined") {
             AdvanceService.bindEmployee(staffKey, selected, staffObj);

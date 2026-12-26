@@ -146,6 +146,37 @@ const UIService = (() => {
     box.style.display = "block";
   }
 
+  // Remet la zone de pointage à neuf (changement de jour)
+  function resetPunchZone() {
+    document.getElementById("pointedBox")?.remove();
+    const wrap = document.getElementById("btnMainWrap");
+    if (wrap) wrap.style.display = "";
+    updateGpsUI({ text: "Localisation GPS…", dotState: "searching", canPunch: false, showRetry: false });
+  }
+
+  // Fenêtre d'information simple (icône, titre, message, bouton OK)
+  function showPopup(icon, title, message) {
+    document.getElementById("infoPopup")?.remove();
+    const overlay = document.createElement("div");
+    overlay.id = "infoPopup";
+    overlay.className = "modal-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "infoPopupTitle");
+    overlay.innerHTML = `
+      <div class="modal-card" style="text-align:center">
+        <div style="font-size:34px;line-height:1.2">${escapeHtml(icon)}</div>
+        <div id="infoPopupTitle" style="font-size:16px;font-weight:900;color:#fff;margin:8px 0">${escapeHtml(title)}</div>
+        <div style="font-size:13px;line-height:1.5;color:var(--text-secondary);white-space:pre-line">${escapeHtml(message)}</div>
+        <div class="modal-actions"><button type="button" class="btn-submit-late">OK</button></div>
+      </div>`;
+    const close = () => overlay.remove();
+    overlay.addEventListener("click", e => { if (e.target === overlay) close(); });
+    overlay.querySelector("button").addEventListener("click", close);
+    document.body.appendChild(overlay);
+    overlay.querySelector("button").focus();
+  }
+
   function initNetworkListener() {
     const bar = document.getElementById("offlineBar");
     function updateNetworkStatus() {
@@ -257,7 +288,10 @@ const UIService = (() => {
   }
 
   return {
+    escapeHtml,
     toast,
+    showPopup,
+    resetPunchZone,
     updateGpsDot,
     setPunchButtonEnabled,
     showRetryGPS,
@@ -293,18 +327,29 @@ const AdminController = (() => {
     let presencesMap = {};
     let motifsMap = {};
 
-    try {
-      const [puSnap, prSnap, moSnap] = await Promise.all([
-        db.ref("punches/" + dStr).once("value"),
-        db.ref("presences/" + dStr).once("value"),
-        db.ref("broadcast/motifs/" + dStr).once("value")
-      ]);
-      punchesMap = puSnap.val() || {};
-      presencesMap = prSnap.val() || {};
-      motifsMap = moSnap.val() || {};
-    } catch (e) {
-      console.warn("Erreur chargement données supervision:", e);
+    // Lectures indépendantes : un refus sur les motifs ne doit pas vider toute la supervision
+    const read = path => withTimeout(db.ref(path).once("value"), 8000).then(s => s.val() || {});
+    const [puRes, prRes, moRes] = await Promise.allSettled([
+      read("punches/" + dStr),
+      read("presences/" + dStr),
+      read("broadcast/motifs/" + dStr)
+    ]);
+    if (puRes.status === "rejected") {
+      console.warn("Erreur chargement supervision:", puRes.reason);
+      if (list) list.innerHTML = `<div style="text-align:center;padding:16px;color:#fca5a5;font-size:12px">⚠️ Pointages illisibles (réseau ou droits d'accès).<br>Fermez puis rouvrez la supervision.</div>`;
+      ["adminStatPresent", "adminStatLate", "adminStatPending"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = "–";
+      });
+      return;
     }
+    punchesMap = puRes.value;
+    if (prRes.status === "fulfilled") presencesMap = prRes.value;
+    if (moRes.status === "fulfilled") motifsMap = moRes.value;
+
+    // Horaires Bar/Service du jour nécessaires pour juger les retards
+    const firstSheetStaff = TeamService.getEquipeList().find(e => e.t === "bar" || e.t === "service");
+    if (firstSheetStaff) await TeamService.ensureTodayShifts(SecurityService.keyStaff(firstSheetStaff.n));
 
     const equipe = TeamService.getEquipeList().slice().sort((a, b) => a.n.localeCompare(b.n));
     let presentCount = 0;
@@ -319,7 +364,9 @@ const AdminController = (() => {
       const pr = presencesMap[staffKey] || null;
 
       const hA = pu?.hA || pr?.hA || "";
-      const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, pr?.hP || pu?.hP || "");
+      const effectiveHP = TeamService.getEffectiveHP(staffKey, dStr, pr?.hP || pu?.hP || "", hA);
+      const isMaladie = !hA && (isExplicitMaladie(pr) || isExplicitMaladie(pu));
+      const isOff = !hA && !isMaladie && (pr?.off === true || (pr?.off !== false && TeamService.isPlannedOff(staffKey, dStr)));
       let isLate = false;
       let lateMin = 0;
 
@@ -338,7 +385,7 @@ const AdminController = (() => {
       if (hA) {
         presentCount++;
         if (isLate) lateCount++;
-      } else {
+      } else if (!isMaladie && !isOff) {
         pendingCount++;
       }
 
@@ -354,9 +401,16 @@ const AdminController = (() => {
           } else {
             statusBadge = `<span class="admin-status-badge admin-status-late">😔 +${lateMin}m (${escapeHtml(hA)})</span>`;
           }
+        } else if (!effectiveHP) {
+          // Aucun horaire connu : on ne peut pas affirmer « à l'heure »
+          statusBadge = `<span class="admin-status-badge admin-status-none">Pointé (${escapeHtml(hA)})</span>`;
         } else {
           statusBadge = `<span class="admin-status-badge admin-status-ontime">✓ À l'heure (${escapeHtml(hA)})</span>`;
         }
+      } else if (isMaladie) {
+        statusBadge = `<span class="admin-status-badge admin-status-mild">🩺 Maladie</span>`;
+      } else if (isOff) {
+        statusBadge = `<span class="admin-status-badge admin-status-none">Repos</span>`;
       } else {
         statusBadge = `<span class="admin-status-badge admin-status-none">Non pointé</span>`;
       }
@@ -446,12 +500,7 @@ const AdminController = (() => {
     if (selected) {
       const staffKey = SecurityService.keyStaff(selected);
       bc.child("resets/" + staffKey).on("value", s => {
-        const v = s.val();
-        if (!v) return;
-        const ackKey = `gc_ack_reset_one__${staffKey}`;
-        const last = Number(sessionStorage.getItem(ackKey) || 0);
-        if (Number(v) <= last) return;
-        sessionStorage.setItem(ackKey, String(v));
+        if (!StorageService.isNewResetSignal(`reset_one__${staffKey}`, s.val())) return;
         UIService.toast("Reset reçu ✅");
         StorageService.resetAll();
         setTimeout(() => location.reload(), 250);
@@ -459,22 +508,14 @@ const AdminController = (() => {
     }
 
     bc.child("resetPunchesAt").on("value", s => {
-      const v = s.val();
-      if (!v) return;
-      const last = Number(sessionStorage.getItem("gc_ack_resetPunchesAt") || 0);
-      if (Number(v) <= last) return;
-      sessionStorage.setItem("gc_ack_resetPunchesAt", String(v));
+      if (!StorageService.isNewResetSignal("resetPunchesAt", s.val())) return;
       UIService.toast("Reset global reçu ✅");
       StorageService.resetAll();
       setTimeout(() => location.reload(), 250);
     });
 
     bc.child("resetPinsAt").on("value", s => {
-      const v = s.val();
-      if (!v) return;
-      const last = Number(sessionStorage.getItem("gc_ack_resetPinsAt") || 0);
-      if (Number(v) <= last) return;
-      sessionStorage.setItem("gc_ack_resetPinsAt", String(v));
+      if (!StorageService.isNewResetSignal("resetPinsAt", s.val())) return;
       UIService.toast("Reset PIN reçu ✅");
       localStorage.removeItem("gc_device_pin");
       StorageService.clearSelectedStaff();
@@ -485,6 +526,7 @@ const AdminController = (() => {
   return {
     init,
     setRole: (r) => { currentRole = r; },
+    getRole: () => currentRole,
     attachBroadcastListener
   };
 })();

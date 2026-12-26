@@ -10,6 +10,19 @@ if (typeof Config === "undefined" && typeof require !== "undefined") {
   global.Config = require("./config.js").Config;
 }
 
+/**
+ * Limite l'attente d'une promesse. Hors-ligne, Firebase ne répond jamais :
+ * sans cette limite l'interface resterait figée.
+ * L'erreur levée porte code = "TIMEOUT".
+ */
+function withTimeout(promise, ms) {
+  let timer;
+  const limit = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error("Délai réseau dépassé"), { code: "TIMEOUT" })), ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
 // ─────────────────────────────────────────────────────────────────────────
 // 1. TIME SERVICE (Anti-fraude Horodatage Serveur GMT)
 // ─────────────────────────────────────────────────────────────────────────
@@ -97,6 +110,12 @@ const SecurityService = (() => {
     return keyStaff(name);
   }
 
+  // Découpe un nom ou une clé en mots entiers, sans accents ("EN-NHAILI Soumia" → EN, NHAILI, SOUMIA)
+  function nameTokens(name) {
+    return String(name || "").toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .split(/[^A-Z0-9]+/).filter(Boolean);
+  }
+
   // Hashage SHA-256 avec sel pour le code PIN
   async function hashPin(pin) {
     if (!pin) return "";
@@ -120,6 +139,7 @@ const SecurityService = (() => {
     normalizeRole,
     keyStaff,
     makeEmpId,
+    nameTokens,
     hashPin,
     verifyPin
   };
@@ -221,6 +241,10 @@ const StaffPhotoService = (() => {
     "OUASSIR": "images/QUASSIR_HICHAM.jpg",
     "SBAI_HAKIMA": "images/SBAI_HAKIMA.jpg",
     "SBAI": "images/SBAI_HAKIMA.jpg",
+    "EL_GORRAMY_SOUAD": "images/ELGORRAMY_SOUAD.jpg",
+    "ELGORRAMY_SOUAD": "images/ELGORRAMY_SOUAD.jpg",
+    "EL_GOURRAMY_SOUAD": "images/ELGORRAMY_SOUAD.jpg",
+    "ELGOURRAMY_SOUAD": "images/ELGORRAMY_SOUAD.jpg",
     "TOUATI_OMAR": "images/TOUATI_OMAR.jpg",
     "TOUATI": "images/TOUATI_OMAR.jpg",
     "WALID": "images/WALID.jpg",
@@ -269,14 +293,6 @@ const StaffPhotoService = (() => {
     if (!name) return null;
     const clean = normalize(name);
 
-    // 1. Détection prioritaire explicite pour Karima et Saad
-    if (clean.includes("KARIMA") || clean.includes("SERGINI")) {
-      return "images/SERGINI_IDRISSI_KARIMA.jpg";
-    }
-    if (clean.includes("SAAD") || clean.includes("OUDGHRI") || clean.includes("OUDGHRISSAAD")) {
-      return "images/IDRISSI_OUDGHRI_SAAD.jpg";
-    }
-
     if (PHOTO_MAP[clean]) return PHOTO_MAP[clean];
 
     const simpleClean = simplify(clean);
@@ -284,22 +300,18 @@ const StaffPhotoService = (() => {
       if (simplify(key) === simpleClean) return url;
     }
 
-    // Correspondance partielle sécurisée (ignore les sous-mots ambigus)
-    for (const [key, url] of Object.entries(PHOTO_MAP)) {
-      if (key === "IDRISSI") continue;
-      if (clean.includes(key) || key.includes(clean)) return url;
-    }
+    // Correspondance par MOTS ENTIERS (jamais par morceaux de mots) :
+    // un prénom courant partagé (Mohamed, Youssef, Fatima…) ne suffit pas.
+    const words = clean.split("_").filter(Boolean).map(simplify);
+    const entries = Object.entries(PHOTO_MAP).map(([key, url]) => [key.split("_").map(simplify), url]);
 
-    const words = clean.split("_").filter(w => w.length >= 4 && w !== "IDRISSI");
-    for (const w of words) {
-      if (PHOTO_MAP[w]) return PHOTO_MAP[w];
-      const sw = simplify(w);
-      for (const [key, url] of Object.entries(PHOTO_MAP)) {
-        if (key === "IDRISSI") continue;
-        if (simplify(key).includes(sw) || sw.includes(simplify(key))) {
-          return url;
-        }
-      }
+    // a. Nom + prénom présents, quel que soit l'ordre
+    for (const [kw, url] of entries) {
+      if (kw.length >= 2 && kw.every(w => words.includes(w))) return url;
+    }
+    // b. Mot distinctif seul (nom de famille). ALAOUI est trop répandu pour identifier quelqu'un.
+    for (const [kw, url] of entries) {
+      if (kw.length === 1 && kw[0] !== simplify("ALAOUI") && words.includes(kw[0])) return url;
     }
 
     return null;
@@ -550,7 +562,30 @@ const StorageService = (() => {
       if (hhmm) _storage.setItem(KEYS.punchTime(d, k), hhmm);
     },
 
-    resetAll: () => _storage.clear()
+    // Efface les données de l'appareil, mais conserve les accusés de réception des resets
+    // (sinon le même reset se rejouerait à chaque ouverture) et l'état d'installation PWA.
+    resetAll: () => {
+      Object.keys(_storage._data || _storage)
+        .filter(k => k.startsWith("gc_") && !k.startsWith("gc_ack_") && !k.startsWith("gc_pwa_"))
+        .forEach(k => _storage.removeItem(k));
+    },
+
+    /**
+     * Indique si un signal de reset est nouveau pour cet appareil, et le mémorise.
+     * Première observation : simple point de départ, un ancien reset n'est pas rejoué.
+     */
+    isNewResetSignal: (name, value) => {
+      const key = `gc_ack_${name}`;
+      const known = _storage.getItem(key);
+      const v = Number(value) || 0;
+      if (known === null || known === undefined) {
+        _storage.setItem(key, String(v));
+        return false;
+      }
+      if (v <= Number(known)) return false;
+      _storage.setItem(key, String(v));
+      return true;
+    }
   };
 })();
 
@@ -756,6 +791,7 @@ const GpsService = (() => {
 // Export CommonJS pour les tests unitaires automatisés
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    withTimeout,
     TimeService,
     SecurityService,
     StaffPhotoService,

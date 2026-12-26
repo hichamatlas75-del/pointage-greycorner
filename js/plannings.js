@@ -5,6 +5,11 @@
  * =========================================================================
  */
 
+// Compatibilité Node.js pour l'exécution des tests automatisés
+if (typeof SecurityService === "undefined" && typeof require !== "undefined") {
+  Object.assign(global, require("./services.js"));
+}
+
 const TeamService = (() => {
   let equipeList = [];
   let equipeMap = new Map();
@@ -28,16 +33,18 @@ const TeamService = (() => {
       const normNom = nom.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
       const normPrenom = prenom.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
 
-      // Exclusion stricte des collaborateurs retirés (Najia El Azhary, Anissa/Souad El Gorramy)
-      if (normNom.includes("AZHARY") || normPrenom.includes("NAJIA") ||
-          normNom.includes("ELGORRAMY") || normPrenom.includes("ANISSA") || normPrenom.includes("SOUAD")) {
-        continue;
-      }
+      // Exclusion des collaborateurs retirés, sur nom ET prénom : Najia El Azhary, Anissa El Gorramy.
+      // Souad El Gorramy fait toujours partie de l'équipe ménage (avec Edrissia).
+      const fullNorm = `${normNom} ${normPrenom}`;
+      if (/AZHAR[YI]/.test(fullNorm) || (/GOU?R+AM[YI]/.test(fullNorm) && fullNorm.includes("ANISSA"))) continue;
 
       const full = `${nom} ${prenom}`;
       if (seen.has(full)) continue;
       seen.add(full);
-      out.push({ n: full, t: poste });
+      const member = { n: full, t: poste };
+      const cin = String(x.cin || x.CIN || "").trim();
+      if (cin) member.cin = cin;
+      out.push(member);
     }
     return out;
   }
@@ -45,13 +52,23 @@ const TeamService = (() => {
   function isSecuriteRole(empKey) {
     if (!empKey) return false;
     const e = equipeMap.get(empKey);
-    if (e && (e.t === "securite" || e.t === "sécurité")) return true;
-    const selected = StorageService.getSelectedStaff();
-    if (selected) {
-      const s = equipeList.find(x => SecurityService.keyStaff(x.n) === empKey || x.n === selected);
-      if (s && (s.t === "securite" || s.t === "sécurité")) return true;
-    }
-    return false;
+    return !!e && (e.t === "securite" || e.t === "sécurité");
+  }
+
+  /**
+   * Reconnaît un collaborateur par MOTS ENTIERS ("SLIMANE" n'est pas "IMANE").
+   * - le nom de famille suffit ;
+   * - le prénom seul ne suffit que dans le bon poste, et si aucun collègue de ce poste
+   *   ne porte déjà le nom de famille attendu.
+   */
+  function matchPerson(empKey, { last, first, role }) {
+    const tokens = SecurityService.nameTokens(empKey);
+    const hasLast = toks => toks.some(t => last.includes(t));
+    if (hasLast(tokens)) return true;
+    if (!tokens.some(t => first.includes(t))) return false;
+    const e = equipeMap.get(empKey);
+    if (e && e.t !== role) return false;
+    return !equipeList.some(x => x.t === role && hasLast(SecurityService.nameTokens(x.n)));
   }
 
   // ─── PLANNING FIXE CUISINE (Hebdomadaire) ───
@@ -112,7 +129,7 @@ const TeamService = (() => {
       KHAOULA: { hP: "07:00", off: false, shift: "07h — 15h" },
       FATIMA:  { hP: "07:00", off: false, shift: "07h — 15h" },
       JIHANE:  { hP: "14:00", off: false, shift: "14h — F.S" },
-      IMANE:   { hP: "11:00", off: false, shift: "10h — 18h" },
+      IMANE:   { hP: "11:00", off: false, shift: "11h — 18h" },
       ANAS:    { hP: "14:00", off: false, shift: "14h — F.S" },
       JAWAD:   { hP: "14:00", off: false, shift: "14h — F.S" },
       SAAD:    { hP: "13:00", off: false, shift: "13h — F.S" }
@@ -122,25 +139,35 @@ const TeamService = (() => {
       KHAOULA: { hP: "07:00", off: false, shift: "07h — 15h" },
       FATIMA:  { hP: "07:00", off: false, shift: "07h — 15h" },
       JIHANE:  { hP: "14:00", off: false, shift: "14h — F.S" },
-      IMANE:   { hP: "11:00", off: false, shift: "10h — 18h" },
+      IMANE:   { hP: "11:00", off: false, shift: "11h — 18h" },
       ANAS:    { hP: "14:00", off: false, shift: "14h — F.S" },
       JAWAD:   { hP: "14:00", off: false, shift: "14h — F.S" },
       SAAD:    { hP: "14:00", off: false, shift: "14h — 21h" }
     }
   };
 
+  const CUISINE_STAFF = {
+    NAOUAL:  { last: ["BOUCHNAK"], first: ["NAOUAL"] },
+    KHAOULA: { last: ["BELQASSE", "BELQASIM", "BELQASSIM", "BELQASMI", "BELQAS"], first: ["KHAOULA"] },
+    FATIMA:  { last: ["ZAIR"], first: ["FATIMA"] },
+    JIHANE:  { last: ["MAJDOUB"], first: ["JIHANE"] },
+    IMANE:   { last: ["MOUJAHID"], first: ["IMANE"] },
+    ANAS:    { last: ["BOURAHMA"], first: ["ANAS"] },
+    JAWAD:   { last: ["LEMSSIEH", "LAMSSIAH"], first: ["JAWAD", "JAOUAD"] },
+    SAAD:    { last: ["OUDGHRI", "OUDGHIRI", "OUDGHRISSAAD"], first: ["SAAD"] }
+  };
+
   function matchCuisineStaffKey(nameOrKey) {
     if (!nameOrKey) return null;
-    const s = String(nameOrKey).toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    if (s.includes("NAOUAL") || s.includes("BOUCHNAK")) return "NAOUAL";
-    if (s.includes("KHAOULA") || s.includes("BELQAS")) return "KHAOULA";
-    if (s.includes("FATIMA") || s.includes("ZAIR")) return "FATIMA";
-    if (s.includes("JIHANE") || s.includes("MAJDOUB")) return "JIHANE";
-    if (s.includes("IMANE") || s.includes("MOUJAHID")) return "IMANE";
-    if (s.includes("ANAS") || s.includes("BOURAHMA")) return "ANAS";
-    if (s.includes("JAWAD") || s.includes("JAOUAD") || s.includes("LEMSSIEH") || s.includes("LAMSSIAH")) return "JAWAD";
-    if (s.includes("SAAD") || (s.includes("IDRISSI") && !s.includes("KARIMA") && !s.includes("SERGINI") && (s.includes("OUDGHRI") || s.includes("OUDGHIRI") || s.includes("SAAD")))) return "SAAD";
-    return null;
+    const key = SecurityService.keyStaff(nameOrKey);
+    const tokens = SecurityService.nameTokens(key);
+    if (tokens.includes("KARIMA") || tokens.includes("SERGINI")) return null;
+    if (tokens.includes("IDRISSI") && tokens.includes("SAAD")) return "SAAD";
+    const members = Object.keys(CUISINE_STAFF);
+    // Le nom de famille l'emporte sur le prénom
+    return members.find(m => tokens.some(t => CUISINE_STAFF[m].last.includes(t)))
+      || members.find(m => matchPerson(key, { ...CUISINE_STAFF[m], role: "cuisine" }))
+      || null;
   }
 
   function isCuisineRole(empKey) {
@@ -168,10 +195,32 @@ const TeamService = (() => {
   const SERVICE_SHEET_URL = "https://docs.google.com/spreadsheets/d/1aKrmu7Hdf1tb4_0QFCGC6VYjUVlRKeDJYLYs9qIM6Aw/gviz/tq?tqx=out:csv&gid=0&headers=1";
 
   let todaySheetShifts = new Map();
+  let todaySheetDate = "";   // Les horaires ci-dessus ne valent QUE pour cette date
+  let sheetSync = null;
 
-  async function syncTodayGoogleSheets() {
+  function syncTodayGoogleSheets() {
+    sheetSync = runSheetSync();
+    return sheetSync;
+  }
+
+  // Attend (sans bloquer indéfiniment) les horaires Bar/Service du jour avant de calculer un retard
+  async function ensureTodayShifts(empKey) {
+    const role = equipeMap.get(empKey)?.t;
+    if (role !== "bar" && role !== "service") return;
+    const known = () => todaySheetDate === TimeService.currentDateStr() && todaySheetShifts.has(empKey);
+    if (known()) return;
+    try { await withTimeout(sheetSync || syncTodayGoogleSheets(), 5000); } catch (e) {}
+    if (known()) return;
+    try { await withTimeout(syncTodayGoogleSheets(), 5000); } catch (e) {}
+  }
+
+  async function runSheetSync() {
     try {
       const todayISO = TimeService.currentDateStr();
+      if (todaySheetDate !== todayISO) {
+        todaySheetShifts = new Map();
+        todaySheetDate = todayISO;
+      }
       const [yy, mm, dd] = todayISO.split("-").map(Number);
       const targetDate = new Date(yy, mm - 1, dd);
       targetDate.setHours(0, 0, 0, 0);
@@ -263,9 +312,7 @@ const TeamService = (() => {
   }
 
   function isSoumia(empKey) {
-    if (!empKey) return false;
-    const s = String(empKey).toUpperCase();
-    return s.includes("SOUMIA") || s.includes("NHAILI") || s.includes("NHAJLI") || s.includes("ENNHAILI");
+    return matchPerson(empKey, { last: ["NHAILI", "NHAJLI", "ENNHAILI"], first: ["SOUMIA"], role: "caisse" });
   }
 
   function getSoumiaPlanning(dateISO) {
@@ -281,15 +328,11 @@ const TeamService = (() => {
   }
 
   function isSalil(empKey) {
-    if (!empKey) return false;
-    const s = String(empKey).toUpperCase();
-    return s.includes("SALIL") || s.includes("SALIH") || s.includes("HOUDA");
+    return matchPerson(empKey, { last: ["SALIL", "SALIH"], first: ["HOUDA"], role: "caisse" });
   }
 
   function isBenkhada(empKey) {
-    if (!empKey) return false;
-    const s = String(empKey).toUpperCase();
-    return s.includes("BENKHADA") || s.includes("ABDESLAM") || s.includes("ABDESSLAM") || s.includes("ABDELSSAM");
+    return matchPerson(empKey, { last: ["BENKHADA"], first: ["ABDESLAM", "ABDESSLAM", "ABDELSSAM"], role: "caisse" });
   }
 
   function getCaisseAlternance(empKey, dateISO) {
@@ -321,25 +364,25 @@ const TeamService = (() => {
     S1: {
       title: "Semaine 01",
       schedules: [
-        { day: "lundi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima" } },
+        { day: "lundi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima / Souad / Edrissia" } },
         { day: "mardi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "mercredi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "jeudi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima" } },
-        { day: "vendredi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia" } },
-        { day: "samedi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "dimanche", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia" } }
+        { day: "mercredi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia / Souad / Edrissia" } },
+        { day: "jeudi", matin: { staff: "Fouzia / Souad / Edrissia" }, soir: { staff: "Hakima" } },
+        { day: "vendredi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia / Souad / Edrissia" } },
+        { day: "samedi", matin: { staff: "Hakima / Souad / Edrissia" }, soir: { staff: "Fouzia" } },
+        { day: "dimanche", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia / Souad / Edrissia" } }
       ]
     },
     S2: {
       title: "Semaine 02",
       schedules: [
         { day: "lundi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "mardi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima" } },
-        { day: "mercredi", matin: { staff: "Hakima" }, soir: { staff: "Fouzia" } },
-        { day: "jeudi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima" } },
-        { day: "vendredi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia" } },
-        { day: "samedi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia" } },
-        { day: "dimanche", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia" } }
+        { day: "mardi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima / Souad / Edrissia" } },
+        { day: "mercredi", matin: { staff: "Hakima / Souad / Edrissia" }, soir: { staff: "Fouzia" } },
+        { day: "jeudi", matin: { staff: "Fouzia" }, soir: { staff: "Hakima / Souad / Edrissia" } },
+        { day: "vendredi", matin: { staff: "Hakima / Fouzia / Souad / Edrissia" }, soir: { staff: "Hakima / Fouzia" } },
+        { day: "samedi", matin: { staff: "Hakima / Fouzia" }, soir: { staff: "Hakima / Fouzia / Souad / Edrissia" } },
+        { day: "dimanche", matin: { staff: "Hakima / Fouzia / Souad / Edrissia" }, soir: { staff: "Hakima / Fouzia" } }
       ]
     }
   };
@@ -365,19 +408,18 @@ const TeamService = (() => {
     return false;
   }
 
+  const isHakima = empKey => matchPerson(empKey, { last: ["SBAI"], first: ["HAKIMA"], role: "menage" });
+  const isFouzia = empKey => matchPerson(empKey, { last: ["EZHAR", "ZHAR", "FOUZIA6ZHAR"], first: ["FOUZIA"], role: "menage" });
+
+  // Souad et Edrissia travaillent en équipe : même horaire
+  const isSouad = empKey => matchPerson(empKey, { last: ["GORRAMY", "GOURRAMY", "ELGORRAMY", "ELGOURRAMY"], first: ["SOUAD"], role: "menage" });
+  const isEdrissia = empKey => matchPerson(empKey, { last: ["ABOUARSA"], first: ["EDRISSIA", "EDDRISSIA", "IDRISSIA", "DRISSIA"], role: "menage" });
+
   function isMenageRole(empKey) {
     if (!empKey) return false;
-    const clean = String(empKey).toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    if (clean.includes("NAJIA") || clean.includes("AZHARY") || clean.includes("ELAZHARY")) return false;
     const e = equipeMap.get(empKey);
     if (e && (e.t === "menage" || e.t === "ménage")) return true;
-    const selected = StorageService.getSelectedStaff();
-    if (selected) {
-      const s = equipeList.find(x => SecurityService.keyStaff(x.n) === empKey || x.n === selected);
-      if (s && (s.t === "menage" || s.t === "ménage")) return true;
-    }
-    return clean.includes("SBAI") || clean.includes("HAKIMA") ||
-           clean.includes("FOUZIA") || clean.includes("EZHAR") || clean.includes("ZHAR");
+    return isHakima(empKey) || isFouzia(empKey) || isSouad(empKey) || isEdrissia(empKey);
   }
 
   function getMenagePlanningInfo(empKey, dateISO, currentHA = "") {
@@ -399,13 +441,16 @@ const TeamService = (() => {
     const weekData = MENAGE_PLANNING_DATA[weekKey];
     const daySchedule = weekData?.schedules?.find(s => s.day === dayName);
 
-    const cleanKey = String(empKey).toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const hakima = isHakima(empKey);
+    const fouzia = !hakima && isFouzia(empKey);
+    const souadTeam = !hakima && !fouzia && (isSouad(empKey) || isEdrissia(empKey));
 
     function matchShift(shiftText) {
       if (!shiftText) return false;
       const st = shiftText.toUpperCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      if (cleanKey.includes("HAKIMA") && st.includes("HAKIMA")) return true;
-      if ((cleanKey.includes("FOUZIA") || cleanKey.includes("EZHAR") || cleanKey.includes("ZHAR")) && st.includes("FOUZIA")) return true;
+      if (hakima && st.includes("HAKIMA")) return true;
+      if (fouzia && st.includes("FOUZIA")) return true;
+      if (souadTeam && st.includes("SOUAD")) return true;
       return false;
     }
 
@@ -417,20 +462,21 @@ const TeamService = (() => {
       inSoir = matchShift(daySchedule.soir?.staff);
     }
 
-    // Pointage auto selon planning : adaptation automatique selon heure de pointage
-    if (!inMatin && !inSoir) {
-      const timeCheck = currentHA || TimeService.currentTimeHHMM();
-      const minCheck = TimeService.timeToMin(timeCheck) || 0;
-      if (minCheck > 0 && minCheck < 690) {
-        inMatin = true;
-      } else {
-        inSoir = true;
+    // Personne absente du planning fixe : le service est déduit de l'heure de POINTAGE,
+    // jamais de l'heure à laquelle on consulte l'écran.
+    const isPlanned = hakima || fouzia || souadTeam;
+    if (!isPlanned) {
+      const minCheck = TimeService.timeToMin(currentHA);
+      if (minCheck !== null) {
+        if (minCheck < 690) inMatin = true;
+        else inSoir = true;
       }
     }
 
     let shiftLabel = "Repos (OFF)";
     let hP = null;
-    const off = !inMatin && !inSoir;
+    const off = isPlanned && !inMatin && !inSoir;
+    if (!isPlanned) shiftLabel = "Non planifié";
 
     if (inMatin && inSoir) {
       shiftLabel = `Double (${matinTime} + ${soirTime})`;
@@ -455,7 +501,18 @@ const TeamService = (() => {
     };
   }
 
-  function getEffectiveHP(empKey, dateISO, presHP = "") {
+  // Repos prévu au planning (hors saisie RH dans presences)
+  function isPlannedOff(empKey, dateISO) {
+    const [y, m, d] = String(dateISO || "").split("-").map(Number);
+    if (!y || !m || !d) return false;
+    if (isSecuriteRole(empKey)) return new Date(Date.UTC(y, m - 1, d)).getUTCDay() === 1;
+    if (isSoumia(empKey)) return !!getSoumiaPlanning(dateISO)?.off;
+    if (getCuisinePlanning(empKey, dateISO)?.off) return true;
+    return isMenageRole(empKey) && !!getMenagePlanningInfo(empKey, dateISO)?.off;
+  }
+
+  // hA (heure de pointage) ne sert qu'au ménage non planifié, pour déduire matin ou soir
+  function getEffectiveHP(empKey, dateISO, presHP = "", hA = "") {
     if (presHP) return presHP;
     if (isSoumia(empKey)) {
       const plan = getSoumiaPlanning(dateISO);
@@ -470,9 +527,9 @@ const TeamService = (() => {
     if (isSecuriteRole(empKey)) return "09:00";
     const plan = getCuisinePlanning(empKey, dateISO);
     if (plan && !plan.off && plan.hP) return plan.hP;
-    if (todaySheetShifts.has(empKey)) return todaySheetShifts.get(empKey);
+    if (dateISO === todaySheetDate && todaySheetShifts.has(empKey)) return todaySheetShifts.get(empKey);
     if (isMenageRole(empKey)) {
-      const menagePlan = getMenagePlanningInfo(empKey, dateISO);
+      const menagePlan = getMenagePlanningInfo(empKey, dateISO, hA);
       if (menagePlan && !menagePlan.off && menagePlan.hP) return menagePlan.hP;
       return "";
     }
@@ -504,8 +561,16 @@ const TeamService = (() => {
     getMenageWeekKey,
     getCuisinePlanning,
     getEffectiveHP,
+    isPlannedOff,
+    normalizeSnapshot,
+    ensureTodayShifts,
     syncTodayGoogleSheets,
-    attachListener
+    attachListener,
+    // Réservé aux tests automatisés
+    _setEquipe: list => {
+      equipeList = list;
+      equipeMap = new Map(list.map(e => [SecurityService.keyStaff(e.n), e]));
+    }
   };
 })();
 
